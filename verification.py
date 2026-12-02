@@ -13,7 +13,7 @@ import shutil
 import socket
 import ssl
 import time
-from urllib.parse import quote, urlsplit, urljoin, urldefrag
+from urllib.parse import parse_qsl, quote, urlsplit, urljoin, urldefrag
 
 from report_ui import page
 import xml.etree.ElementTree as ET
@@ -462,6 +462,39 @@ class Page(HTMLParser):
             self.in_head = False
 
 
+class ReflectionContexts(HTMLParser):
+    """Locate existing query values in HTML without retaining response snippets."""
+
+    def __init__(self, parameters):
+        super().__init__()
+        self.parameters = parameters
+        self.locations = []
+        self.in_script = False
+
+    def record(self, context, content):
+        if len(self.locations) >= 20 or not content:
+            return
+        names = sorted({name for name, value in self.parameters if value in content})
+        if names:
+            line, column = self.getpos()
+            self.locations.append({'Context': context, 'Parameters': names, 'Line': line, 'Column': column + 1})
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'script':
+            self.in_script = True
+        for name, value in attrs:
+            if name.startswith('on') or name in {'href', 'src', 'srcdoc', 'action', 'formaction'}:
+                self.record(f'{name} attribute on <{tag}>', value)
+
+    def handle_endtag(self, tag):
+        if tag == 'script':
+            self.in_script = False
+
+    def handle_data(self, data):
+        if self.in_script:
+            self.record('Inline script block', data)
+
+
 def fetch(client, url, stop, timeout, headers=None):
     deadline = time.monotonic() + timeout
     with client.stream('GET', url, headers=headers) as response:
@@ -518,9 +551,62 @@ def collect_http(target, args, stop):
             if 'html' in response.headers.get('content-type', '').lower():
                 page.feed(body.decode(response.encoding or 'utf-8', errors='replace'))
             s['meta_csp'] = page.meta_csp
+            if not s.get('cross_origin_redirect'):
+                s['passive_observations'] = passive_http_observations(response, body)
     except (httpx.HTTPError, ValueError, UnicodeError) as exc:
         s['error'] = type(exc).__name__
     return s
+
+
+def passive_http_observations(response, body):
+    observations = []
+
+    def record(title, evidence, note):
+        observations.append(dict(title=title, evidence=evidence, note=note,
+                                 http_status=response.status_code))
+
+    origin = response.headers.get('access-control-allow-origin', '').strip()
+    credentials = response.headers.get('access-control-allow-credentials', '').strip()
+    if origin in ('*', 'null'):
+        record('Broad CORS origin policy',
+               {'Access-Control-Allow-Origin': origin,
+                'Access-Control-Allow-Credentials': credentials == 'true'},
+               'Review which origins need access. Browsers reject credentialed reads when the allowed origin is *.')
+
+    media_type = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+    if not (media_type.startswith('text/') or media_type == 'application/json' or media_type.endswith('+json')):
+        return observations
+    text = body.decode(response.encoding or 'utf-8', errors='replace')
+    normalized_text = text.lower()
+    try:
+        parameters = parse_qsl(urlsplit(str(response.url)).query, max_num_fields=128)
+    except ValueError:
+        parameters = []
+    parameters = [(name, value) for name, value in parameters if len(value.strip()) >= 8]
+    contexts = ReflectionContexts(parameters)
+    if media_type == 'text/html' and parameters:
+        contexts.feed(text)
+        contexts.close()
+    reflected = sum(value in text for _, value in parameters)
+    if contexts.locations:
+        record('Possible Cross-Site Scripting (XSS)', {'HTML locations': contexts.locations, 'Content type': media_type},
+               'Review context-specific escaping. Locations point to the start of the HTML tag or script text. Reflection alone does not establish script execution.')
+        observations[-1]['endpoint'] = str(response.url.copy_with(query=None, fragment=None))
+    elif reflected:
+        record('Query input reflected in response', {'Exact value matches': reflected, 'Content type': media_type},
+               'Review the rendering context and escaping. The evidence records exact matches without retaining parameter values.')
+
+    for title, signatures in (
+        ('Database error exposed', ('SQLSTATE[', 'Unclosed quotation mark after the character string',
+                                    'You have an error in your SQL syntax', 'sqlite3.OperationalError:')),
+        ('Filesystem error exposed', ('FileNotFoundError: [Errno 2]', 'PermissionError: [Errno 13]',
+                                      'failed to open stream:', 'java.io.FileNotFoundException:')),
+    ):
+        matches = [signature for signature in signatures if signature.lower() in normalized_text]
+        if matches:
+            record(title, {'Matched response markers': matches},
+                   'Review application error handling. Diagnostic text can also appear in ordinary page content.')
+    return observations
 
 
 def collect_tls(s, args, folder, stop, run_command, redact, modules=None):
@@ -708,17 +794,34 @@ def render_report(report):
               if finding.get('status') == 'found' and finding.get('verified') is True]
     rows = []
     for f in sorted(checks, key=lambda finding: finding['check']):
-        rows.append('<details class="finding" data-group="' + esc(f['group']) + '"><summary>' + esc(f['check']) +
+        rows.append((f['check'], '<details class="finding" data-group="' + esc(f['group']) + '"><summary>' + esc(f['check']) +
             '</summary><div class="finding-content"><div data-field="sources"><h3>Tool / probe evidence</h3>' +
             render_sources(f.get('evidence_sources', []), compact=True) + '</div><div data-field="evidence"><h3>Evidence / limits</h3>' +
             ('' if any(source.get('raw_output') for source in f.get('evidence_sources', [])) and not any(source.get('tool') == 'WebRaptor HTTP collector (httpx)' for source in f.get('evidence_sources', [])) else
              '<pre>' + esc(json.dumps(f['evidence'], ensure_ascii=False, indent=2)) + '</pre>') + '<p>' + esc(f['note']) +
-            '</p><p class="muted">' + esc(f['context']) + '</p></div></div></details>')
-    body = '<section class="finding-group scanner-section" id="findings-summary"><div class="findings-header"><h2>Findings Summary <span class="finding-count" aria-label="' + str(len(checks)) + ' findings">' + str(len(checks)) + '</span></h2>'
-    if rows:
+            '</p><p class="muted">' + esc(f['context']) + '</p></div></div></details>'))
+    observations = report.get('passive_observations', [])
+    count = len(checks) + len(observations)
+    body = '<section class="finding-group scanner-section" id="findings-summary"><div class="findings-header"><h2>Findings Summary <span class="finding-count" aria-label="' + str(len(checks)) + ' verified, ' + str(len(observations)) + ' need review">' + str(count) + '</span></h2>'
+    if count:
         body += '<div class="finding-controls" role="group" aria-label="Finding controls"><button type="button" id="expandAll" aria-controls="findings-summary" aria-label="Expand all findings" title="Expand all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 8 5-5 5 5M7 16l5 5 5-5M5 12h14"/></svg></button><button type="button" id="collapseAll" aria-controls="findings-summary" aria-label="Collapse all findings" title="Collapse all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 3 5 5 5-5M7 21l5-5 5 5M5 12h14"/></svg></button></div>'
-    body += '</div><p class="group-intro">Verified findings for this target, with supporting tool evidence. Findings may include false positives; review the evidence carefully and validate each finding.</p>'
-    body += ''.join(rows) if rows else '<p class="muted">No findings met the found-and-verified criteria. Review the complete check record for coverage and incomplete checks.</p>'
+    body += '</div><p class="group-intro">Review the evidence for each finding. Automated results may include false positives.</p>'
+    for item in observations:
+        endpoint = item.get('endpoint', '')
+        endpoint_link = ''
+        if urlsplit(endpoint).scheme in ('http', 'https') and urlsplit(endpoint).hostname:
+            endpoint_link = ('<p>Endpoint <a href="' + esc(endpoint) +
+                             '" target="_blank" rel="noopener noreferrer">' + esc(endpoint) + '</a></p>')
+        rows.append((
+                item['title'],
+                '<details class="finding"><summary>' + esc(item['title']) +
+                ' <span class="chip">Needs review</span></summary><div class="finding-content"><div>' +
+                '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + endpoint_link + '<pre>' +
+                esc(json.dumps(item['evidence'], ensure_ascii=False, indent=2)) +
+                '</pre><p>' + esc(item['note']) + '</p><a href="' +
+                esc(item['artifact']) + '">Open HTTP evidence</a></div></div></details>'
+        ))
+    body += ''.join(markup for _, markup in sorted(rows, key=lambda row: row[0].casefold())) if rows else '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
     body += '</section>'
     from scanner_report import detected_platforms, render_scanner_results, render_secret_exposures, robots_txt_url
     scanner_results = report.get('scanner_results', [])
@@ -744,13 +847,15 @@ def redact_tree(value, redact):
 
 def capture_sources(snapshot, folder, redact):
     """Persist the actual collector/probe evidence, excluding unrelated headers."""
-    selected = set(SECURITY_HEADERS) | {'content-type', 'content-encoding', 'server'}
+    selected = set(SECURITY_HEADERS) | {'content-type', 'content-encoding', 'server',
+                                       'access-control-allow-origin', 'access-control-allow-credentials'}
     http = dict(target=snapshot['target'], url=snapshot.get('http_url', snapshot['target']), method='GET',
                 redirects_followed=bool(snapshot.get('redirect_chain')), redirect_chain=snapshot.get('redirect_chain', []),
                 http_status=snapshot.get('http_status'), server=snapshot.get('server'), error=snapshot.get('error'),
                 certificate_validation=snapshot.get('certificate_validation'),
                 headers=[(k, v) for k, v in snapshot['headers'] if k.lower() in selected],
-                meta_csp=snapshot.get('meta_csp', []), truncated=snapshot.get('truncated'))
+                meta_csp=snapshot.get('meta_csp', []), truncated=snapshot.get('truncated'),
+                passive_observations=snapshot.get('passive_observations', []))
     tls = {key: snapshot[key] for key in ('target', 'tls13', 'tls13_evidence', 'certificate_names',
            'certificate_not_after', 'certificate_error', 'certificate_chain_validated', 'tls_not_applicable') if key in snapshot}
     for name, data in (('verification_http.json', http), ('verification_tls_probes.json', tls)):
@@ -852,6 +957,10 @@ def assess_target(target, args, folder, stop, run_command, redact, modules=()):
                   server=snapshot.get('server', 'Unavailable' if snapshot.get('error') else 'Not recorded'),
                   http_certificate_validation=snapshot.get('certificate_validation'))
     from scanner_report import collect_scanner_results
+    if 'passive_observations' in snapshot:
+        report['passive_observations'] = [
+            dict(item, artifact='verification_http.json') for item in snapshot['passive_observations']
+        ]
     report['scanner_results'] = collect_scanner_results(modules, folder)
     report['status'] = ('cancelled' if stop.is_set() else
                         'incomplete' if any(c['status'] == 'unknown' for c in report['checks']) else 'completed')
