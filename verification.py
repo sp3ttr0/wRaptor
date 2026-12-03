@@ -470,6 +470,7 @@ class ReflectionContexts(HTMLParser):
         self.parameters = parameters
         self.locations = []
         self.in_script = False
+        self.in_pre = False
 
     def record(self, context, content):
         if len(self.locations) >= 20 or not content:
@@ -482,6 +483,8 @@ class ReflectionContexts(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag == 'script':
             self.in_script = True
+        if tag == 'pre':
+            self.in_pre = True
         for name, value in attrs:
             if name.startswith('on') or name in {'href', 'src', 'srcdoc', 'action', 'formaction'}:
                 self.record(f'{name} attribute on <{tag}>', value)
@@ -489,10 +492,14 @@ class ReflectionContexts(HTMLParser):
     def handle_endtag(self, tag):
         if tag == 'script':
             self.in_script = False
+        if tag == 'pre':
+            self.in_pre = False
 
     def handle_data(self, data):
         if self.in_script:
             self.record('Inline script block', data)
+        elif self.in_pre:
+            self.record('Text inside <pre>', data)
 
 
 def fetch(client, url, stop, timeout, headers=None):
