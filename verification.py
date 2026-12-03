@@ -883,6 +883,29 @@ def saved_dom_observations(paths, folder, redact):
     return observations, coverage
 
 
+def render_reflection_locations(locations, response_url):
+    try:
+        parameters = parse_qsl(urlsplit(response_url).query, max_num_fields=128)
+    except ValueError:
+        parameters = []
+    entries = []
+    for location in locations:
+        where = html.escape(location['Context'])
+        line = html.escape(str(location['Line']))
+        column = html.escape(str(location['Column']))
+        for name in location.get('Parameters') or [None]:
+            values = {value for key, value in parameters if key == name}
+            value = next(iter(values)) if len(values) == 1 else ''
+            shown = html.escape(value[:120] + ('…' if len(value) > 120 else ''))
+            reflected = f'<br><strong>Reflected input</strong> <code>{shown}</code>' if shown else ''
+            parameter = f'<code>{html.escape(name)}</code>' if name is not None else 'Unavailable'
+            entries.append(
+                f'<li><strong>Location</strong> {where} · line {line}, column {column}'
+                f'<br><strong>Parameter</strong> {parameter}{reflected}</li>'
+            )
+    return '<ul>' + ''.join(entries) + '</ul>'
+
+
 def render_report(report):
     esc = lambda value: html.escape(str(value))
     checks = [enrich_finding(finding) for finding in report['checks']
@@ -921,13 +944,21 @@ def render_report(report):
         if urlsplit(endpoint).scheme in ('http', 'https') and urlsplit(endpoint).hostname:
             endpoint_link = ('<p>Endpoint <a href="' + esc(endpoint) +
                              '" target="_blank" rel="noopener noreferrer">' + esc(endpoint) + '</a></p>')
+        locations = item['evidence'].get('HTML locations')
+        if locations:
+            response_url = report.get('http_url') or report['target']
+            evidence_html = (
+                '<p><strong>Observed request URL</strong> <code>' + esc(response_url) + '</code></p>'
+                + render_reflection_locations(locations, response_url)
+            )
+        else:
+            evidence_html = '<pre>' + esc(json.dumps(item['evidence'], ensure_ascii=False, indent=2)) + '</pre>'
         rows.append((
                 item['title'],
                 '<details class="finding"><summary>' + esc(item['title']) +
                 ' <span class="chip">Needs review</span></summary><div class="finding-content"><div>' +
-                '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + endpoint_link + '<pre>' +
-                esc(json.dumps(item['evidence'], ensure_ascii=False, indent=2)) +
-                '</pre><p>' + esc(item['note']) + '</p><a href="' +
+                '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + endpoint_link + evidence_html +
+                '<p>' + esc(item['note']) + '</p><a href="' +
                 esc(item['artifact']) + '">Open HTTP evidence</a></div></div></details>'
         ))
     body += ''.join(markup for _, markup in sorted(rows, key=lambda row: row[0].casefold())) if rows else '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
