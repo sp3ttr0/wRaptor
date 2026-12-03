@@ -189,6 +189,8 @@ def parse_args(argv=None):
     targets.add_argument('target', nargs='?', metavar='TARGET', help='One domain or HTTP(S) URL, such as example.com or https://example.com/app. Use this OR --targets-file. Bare domains try HTTPS first, then HTTP.')
     targets.add_argument('-l', '--targets-file', metavar='FILE', help='Read domains/URLs from a text file, one per line. Blank lines and lines starting with # are ignored.')
     targets.add_argument('-r', '--resume', metavar='PATH', help='Resume from a previous run folder, its data/ folder, or run.json. Creates a new run and reuses eligible outputs. Supply authentication again; do not combine with a new target.')
+    targets.add_argument('--dom-js', action='append', default=[], type=Path, metavar='FILE',
+                         help='Review a saved JavaScript file for direct DOM XSS indicators. Repeat for more files.')
     scanners = parser.add_argument_group('Scanner selection and tool checks')
     scanners.add_argument('-ct', '--check-tools', action='store_true', help='Check installed scanner versions and required options, then exit without scanning. Takes no target; respects --modules and --exclude.')
     scanners.add_argument('-m', '--modules', metavar='NAMES', default=','.join(MODULES), help='Run only these comma-separated scanners. Choices: curl, whatweb, nikto, waybackurls, ffuf, katana, nuclei, testssl, sslscan. Default: all nine.')

@@ -788,6 +788,94 @@ def render_sources(sources, compact=False):
     return ''.join(blocks) or '<span class="muted">No source recorded; evidence provenance is unavailable.</span>'
 
 
+DOM_SOURCE = r'(?:(?:window|document)\.)?location\.(?:hash|search|href)|document\.referrer'
+JS_IDENTIFIER = r'[A-Za-z_$][\w$]*'
+DOM_VALUE = rf'(?:{DOM_SOURCE}|{JS_IDENTIFIER})'
+DOM_FORWARDER = re.compile(
+    rf'\bfunction\s+(?P<name>{JS_IDENTIFIER})\s*\(\s*(?P<arg>{JS_IDENTIFIER})\s*\)'
+    rf'\s*\{{\s*return[ \t]+(?:(?P<callee>{JS_IDENTIFIER})\s*\(\s*(?P=arg)\s*\)|(?P=arg))\s*;?\s*\}}'
+)
+DOM_CALL = re.compile(rf'(?P<name>{JS_IDENTIFIER})\s*\(\s*(?P<arg>{DOM_VALUE})\s*\)')
+DOM_ASSIGNMENT = re.compile(
+    rf'(?<![\w$.])(?:(?:{JS_IDENTIFIER}\.)*(?P<sink>innerHTML|outerHTML)|'
+    rf'(?:(?:const|let|var)\s+)?(?P<variable>{JS_IDENTIFIER}))\s*=\s*'
+    rf'(?P<value>{JS_IDENTIFIER}\s*\(\s*{DOM_VALUE}\s*\)|{DOM_VALUE})[ \t]*(?=[;,}}\n]|$)'
+)
+
+
+def dom_assignment_flows(script):
+    """Track simple copies and forwarding calls across adjacent statements."""
+    declarations = Counter(re.findall(rf'\bfunction\s+({JS_IDENTIFIER})\s*\(', script))
+    forwarders = {match['name']: match['callee'] for match in DOM_FORWARDER.finditer(script)
+                  if declarations[match['name']] == 1}
+    variables = {}
+    previous_end = 0
+    for match in DOM_ASSIGNMENT.finditer(script):
+        if script[previous_end:match.start()].strip(' \t\r\n;'):
+            variables.clear()
+        previous_end = match.end()
+        value = match['value']
+        call = DOM_CALL.fullmatch(value)
+        calls = []
+        if call:
+            name = call['name']
+            while name in forwarders and name not in calls and len(calls) < 32:
+                calls.append(name)
+                name = forwarders[name]
+            if name is None:
+                value = call['arg']
+        flow = (value, []) if re.fullmatch(DOM_SOURCE, value) else variables.get(value)
+        if call and flow:
+            source, chain = flow
+            flow = (source, [*chain, *(f'{name}()' for name in calls)])
+        variable = match['variable']
+        if variable:
+            forwarders.pop(variable, None)
+            if flow:
+                source, chain = flow
+                variables[variable] = (source, [*chain, variable])
+            else:
+                variables.pop(variable, None)
+        elif flow:
+            source, chain = flow
+            yield match.start(), source, match['sink'], chain
+
+
+def saved_dom_observations(paths, folder, redact):
+    observations = []
+    coverage = []
+    for index, path in enumerate(paths, 1):
+        artifact = f'verification_dom_{index}.txt'
+        try:
+            with path.open('rb') as source_file:
+                script = source_file.read(MAX_BODY + 1)
+        except OSError as exc:
+            (folder / artifact).write_text(redact(f'{path.name}: {type(exc).__name__}\n'), encoding='utf-8')
+            coverage.append(dict(file=path.name, status='Unreadable', artifact=artifact))
+            continue
+        truncated = len(script) > MAX_BODY
+        script = script[:MAX_BODY].decode('utf-8', errors='replace')
+        matches = []
+        for start, source, sink, chain in dom_assignment_flows(script):
+            matches.append(dict(file=path.name, source=source, sink=sink, via=chain,
+                                line=script.count('\n', 0, start) + 1,
+                                column=start - script.rfind('\n', 0, start)))
+            if len(matches) == 20:
+                break
+        evidence = dict(file=path.name, truncated=truncated, matches=matches)
+        (folder / artifact).write_text(json.dumps(redact_tree(evidence, redact), indent=2), encoding='utf-8')
+        status = f'{len(matches)} candidate(s)'
+        if truncated:
+            status += ' · first 2 MiB reviewed'
+        coverage.append(dict(file=path.name, status=status, artifact=artifact))
+        for match in matches:
+            observations.append(dict(title='Possible DOM-Based Cross-Site Scripting (XSS)',
+                                     dom_location=match, artifact=artifact, note=(
+                                         'An assignment pattern matched in saved JavaScript. Review whether '
+                                         'the code is reachable and how the value is handled at runtime.')))
+    return observations, coverage
+
+
 def render_report(report):
     esc = lambda value: html.escape(str(value))
     checks = [enrich_finding(finding) for finding in report['checks']
@@ -807,6 +895,20 @@ def render_report(report):
         body += '<div class="finding-controls" role="group" aria-label="Finding controls"><button type="button" id="expandAll" aria-controls="findings-summary" aria-label="Expand all findings" title="Expand all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 8 5-5 5 5M7 16l5 5 5-5M5 12h14"/></svg></button><button type="button" id="collapseAll" aria-controls="findings-summary" aria-label="Collapse all findings" title="Collapse all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 3 5 5 5-5M7 21l5-5 5 5M5 12h14"/></svg></button></div>'
     body += '</div><p class="group-intro">Review the evidence for each finding. Automated results may include false positives.</p>'
     for item in observations:
+        if location := item.get('dom_location'):
+            dom_details = ''.join(
+                '<li><strong>' + label + '</strong> <code>' + esc(location[key]) + '</code></li>'
+                for key, label in (('file', 'File'), ('line', 'Line'), ('column', 'Column'),
+                                   ('source', 'Source'), ('sink', 'Sink'))
+            )
+            if location.get('via'):
+                dom_details += '<li><strong>Via</strong> <code>' + esc(' → '.join(location['via'])) + '</code></li>'
+            rows.append((item['title'],
+                         '<details class="finding"><summary>' + esc(item['title']) +
+                         ' <span class="chip">Needs review</span></summary><div class="finding-content"><div><ul>' +
+                         dom_details + '</ul><p>' + esc(item['note']) + '</p><a href="' +
+                         esc(item['artifact']) + '">Open JavaScript evidence</a></div></div></details>'))
+            continue
         endpoint = item.get('endpoint', '')
         endpoint_link = ''
         if urlsplit(endpoint).scheme in ('http', 'https') and urlsplit(endpoint).hostname:
@@ -822,6 +924,11 @@ def render_report(report):
                 esc(item['artifact']) + '">Open HTTP evidence</a></div></div></details>'
         ))
     body += ''.join(markup for _, markup in sorted(rows, key=lambda row: row[0].casefold())) if rows else '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
+    if coverage := report.get('dom_js_coverage'):
+        body += '<details><summary>Saved JavaScript review coverage</summary><ul>'
+        body += ''.join('<li><a href="' + esc(entry['artifact']) + '">' + esc(entry['file']) +
+                        '</a> · ' + esc(entry['status']) + '</li>' for entry in coverage)
+        body += '</ul></details>'
     body += '</section>'
     from scanner_report import detected_platforms, render_scanner_results, render_secret_exposures, robots_txt_url
     scanner_results = report.get('scanner_results', [])
@@ -961,6 +1068,9 @@ def assess_target(target, args, folder, stop, run_command, redact, modules=()):
         report['passive_observations'] = [
             dict(item, artifact='verification_http.json') for item in snapshot['passive_observations']
         ]
+    if getattr(args, 'dom_js', None) and not stop.is_set():
+        dom_observations, report['dom_js_coverage'] = saved_dom_observations(args.dom_js, folder, redact)
+        report.setdefault('passive_observations', []).extend(dom_observations)
     report['scanner_results'] = collect_scanner_results(modules, folder)
     report['status'] = ('cancelled' if stop.is_set() else
                         'incomplete' if any(c['status'] == 'unknown' for c in report['checks']) else 'completed')
