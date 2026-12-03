@@ -924,15 +924,19 @@ def render_report(report):
                 esc(item['artifact']) + '">Open HTTP evidence</a></div></div></details>'
         ))
     body += ''.join(markup for _, markup in sorted(rows, key=lambda row: row[0].casefold())) if rows else '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
-    if coverage := report.get('dom_js_coverage'):
-        body += '<details><summary>Saved JavaScript review coverage</summary><ul>'
-        body += ''.join('<li><a href="' + esc(entry['artifact']) + '">' + esc(entry['file']) +
-                        '</a> · ' + esc(entry['status']) + '</li>' for entry in coverage)
-        body += '</ul></details>'
     body += '</section>'
     from scanner_report import detected_platforms, render_scanner_results, render_secret_exposures, robots_txt_url
     scanner_results = report.get('scanner_results', [])
     body = render_scanner_results(scanner_results) + body + render_secret_exposures(scanner_results)
+    if coverage := report.get('dom_js_coverage'):
+        body += (
+            '<details class="evidence-viewer supporting-files" id="supporting-files">'
+            '<summary>Supporting files</summary><div class="evidence-body">'
+            '<h3>Saved JavaScript review coverage</h3><ul>'
+        )
+        body += ''.join('<li><a href="' + esc(entry['artifact']) + '">' + esc(entry['file']) +
+                        '</a> · ' + esc(entry['status']) + '</li>' for entry in coverage)
+        body += '</ul></div></details>'
     return page('WebRaptor Web Application Security Assessment Report', body, report['target'],
                 {'Server': report.get('server', 'Not recorded'), 'HTTP response': report.get('http_status'),
                  'CMS / Framework': detected_platforms(scanner_results),
