@@ -565,6 +565,38 @@ def collect_http(target, args, stop):
     return s
 
 
+SESSION_COOKIE_NAME = re.compile(
+    r'(?:__Host-|__Secure-)?(?:PHPSESSID|JSESSIONID|ASP\.NET_SessionId|connect\.sid|'
+    r'laravel_session|session(?:id|[._-](?:id|token))?|sid)', re.IGNORECASE
+)
+ERROR_DIAGNOSTICS = {
+    'Python traceback': re.compile(r'Traceback \(most recent call last\):', re.I),
+    'PHP exception stack trace': re.compile(r'Stack trace:\s*(?:<[^>]+>\s*)*#0', re.I),
+    'Framework debug page': re.compile(r'Werkzeug Debugger|Django technical 500 response', re.I),
+}
+
+
+def session_cookie_observations(headers):
+    """Record flags from session-like cookies without retaining values."""
+    observations = []
+    for header in headers.get_list('set-cookie'):
+        pair, *attributes = header.split(';')
+        name, separator, _ = pair.partition('=')
+        name = name.strip()
+        if not separator or not SESSION_COOKIE_NAME.fullmatch(name):
+            continue
+        flags = {key.strip().lower(): value.strip().lower()
+                 for attribute in attributes for key, _, value in [attribute.partition('=')]}
+        missing = [flag for flag in ('Secure', 'HttpOnly') if flag.lower() not in flags]
+        same_site = flags.get('samesite')
+        if same_site not in ('lax', 'strict', 'none'):
+            missing.append('SameSite' if same_site is None else 'Valid SameSite')
+        cookie = {'Cookie name': name, 'Flags to review': missing}
+        if missing and cookie not in observations:
+            observations.append(cookie)
+    return observations
+
+
 def passive_http_observations(response, body):
     observations = []
 
@@ -579,6 +611,11 @@ def passive_http_observations(response, body):
                {'Access-Control-Allow-Origin': origin,
                 'Access-Control-Allow-Credentials': credentials == 'true'},
                'Review which origins need access. Browsers reject credentialed reads when the allowed origin is *.')
+
+    cookies = session_cookie_observations(response.headers)
+    if cookies:
+        record('Session cookie flags need review', {'Cookies': cookies},
+               'Review session cookie settings against the application’s HTTPS deployment and cross-site requirements.')
 
     media_type = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
     if not (media_type.startswith('text/') or media_type == 'application/json' or media_type.endswith('+json')):
@@ -613,6 +650,10 @@ def passive_http_observations(response, body):
         if matches:
             record(title, {'Matched response markers': matches},
                    'Review application error handling. Diagnostic text can also appear in ordinary page content.')
+    diagnostic_types = [name for name, pattern in ERROR_DIAGNOSTICS.items() if pattern.search(text)]
+    if diagnostic_types:
+        record('Application diagnostics exposed', {'Diagnostic types': diagnostic_types},
+               'Review whether the response reveals internal errors. Return a generic error to clients and keep diagnostics in server logs.')
     return observations
 
 
@@ -906,13 +947,80 @@ def render_reflection_locations(locations, response_url):
     return '<ul>' + ''.join(entries) + '</ul>'
 
 
+OWASP_2025 = {
+    'A01': 'Broken Access Control',
+    'A02': 'Security Misconfiguration',
+    'A03': 'Software Supply Chain Failures',
+    'A04': 'Cryptographic Failures',
+    'A05': 'Injection',
+    'A06': 'Insecure Design',
+    'A07': 'Authentication Failures',
+    'A08': 'Software or Data Integrity Failures',
+    'A09': 'Security Logging and Alerting Failures',
+    'A10': 'Mishandling of Exceptional Conditions',
+}
+OWASP_CRYPTO_CHECKS = {
+    'Weak SSL/TLS Ciphers', 'TLSv1.3 Disabled', 'SSLv2 Enabled', 'SSLv3 Enabled',
+    'TLSv1.0 Enabled', 'TLSv1.1 Enabled', 'SSL Certificate Using Weak Hashing Algorithm',
+    'Expired SSL Certificate', 'Wildcard SSL Certificates in Use',
+    'HTTP Compression Enabled (BREACH Vulnerability)',
+}
+OWASP_OBSERVATIONS = {
+    'Broad CORS origin policy': 'A02',
+    'Possible Cross-Site Scripting (XSS)': 'A05',
+    'Possible DOM-Based Cross-Site Scripting (XSS)': 'A05',
+    'Query input reflected in response': 'A05',
+    'Database error exposed': 'A10',
+    'Filesystem error exposed': 'A10',
+    'Application diagnostics exposed': 'A10',
+    'Session cookie flags need review': 'A07',
+}
+
+
+def owasp_check_category(name):
+    if name in OWASP_CRYPTO_CHECKS:
+        return 'A04'
+    if name in GUIDANCE:
+        return 'A02'
+    return None
+
+
+def owasp_tag(category):
+    if not category:
+        return ''
+    return f' <span class="chip" title="{OWASP_2025[category]}">{category}:2025</span>'
+
+
+def render_owasp_coverage(report):
+    coverage = {category: Counter() for category in OWASP_2025}
+    for check in report['checks']:
+        category = owasp_check_category(check['check'])
+        status = check.get('status')
+        if category and status != 'not_applicable':
+            coverage[category]['inconclusive' if status == 'unknown' else 'checked'] += 1
+    for item in report.get('passive_observations', []):
+        if category := OWASP_OBSERVATIONS.get(item['title']):
+            coverage[category]['needs review'] += 1
+    rows = []
+    for category, name in OWASP_2025.items():
+        counts = coverage[category]
+        status = ' · '.join(f'{counts[key]} {key}' for key in ('checked', 'inconclusive', 'needs review')
+                            if counts[key]) or 'Not assessed'
+        rows.append(f'<li><strong>{category} {name}</strong> · {status}</li>')
+    return ('<details class="evidence-viewer" id="owasp-coverage"><summary>OWASP Top 10:2025 coverage</summary>'
+            '<div class="evidence-body"><p>Counts apply to individual WebRaptor checks and observations. '
+            'Each category covers risks beyond the checks shown here.</p><ul>' + ''.join(rows) +
+            '</ul></div></details>')
+
+
 def render_report(report):
     esc = lambda value: html.escape(str(value))
     checks = [enrich_finding(finding) for finding in report['checks']
               if finding.get('status') == 'found' and finding.get('verified') is True]
     rows = []
     for f in sorted(checks, key=lambda finding: finding['check']):
-        rows.append((f['check'], '<details class="finding" data-group="' + esc(f['group']) + '"><summary>' + esc(f['check']) +
+        rows.append((f['check'], '<details class="finding" data-group="' + esc(f['group']) + '"><summary><span>' + esc(f['check']) +
+            owasp_tag(owasp_check_category(f['check'])) + '</span>' +
             '</summary><div class="finding-content"><div data-field="sources"><h3>Tool / probe evidence</h3>' +
             render_sources(f.get('evidence_sources', []), compact=True) + '</div><div data-field="evidence"><h3>Evidence / limits</h3>' +
             ('' if any(source.get('raw_output') for source in f.get('evidence_sources', [])) and not any(source.get('tool') == 'WebRaptor HTTP collector (httpx)' for source in f.get('evidence_sources', [])) else
@@ -925,6 +1033,7 @@ def render_report(report):
         body += '<div class="finding-controls" role="group" aria-label="Finding controls"><button type="button" id="expandAll" aria-controls="findings-summary" aria-label="Expand all findings" title="Expand all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 8 5-5 5 5M7 16l5 5 5-5M5 12h14"/></svg></button><button type="button" id="collapseAll" aria-controls="findings-summary" aria-label="Collapse all findings" title="Collapse all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 3 5 5 5-5M7 21l5-5 5 5M5 12h14"/></svg></button></div>'
     body += '</div><p class="group-intro">Review the evidence for each finding. Automated results may include false positives.</p>'
     for item in observations:
+        title = esc(item['title']) + owasp_tag(OWASP_OBSERVATIONS.get(item['title']))
         if location := item.get('dom_location'):
             dom_details = ''.join(
                 '<li><strong>' + label + '</strong> <code>' + esc(location[key]) + '</code></li>'
@@ -934,8 +1043,8 @@ def render_report(report):
             if location.get('via'):
                 dom_details += '<li><strong>Via</strong> <code>' + esc(' → '.join(location['via'])) + '</code></li>'
             rows.append((item['title'],
-                         '<details class="finding"><summary>' + esc(item['title']) +
-                         ' <span class="chip">Needs review</span></summary><div class="finding-content"><div><ul>' +
+                         '<details class="finding"><summary><span>' + title +
+                         ' <span class="chip">Needs review</span></span></summary><div class="finding-content"><div><ul>' +
                          dom_details + '</ul><p>' + esc(item['note']) + '</p><a href="' +
                          esc(item['artifact']) + '">Open JavaScript evidence</a></div></div></details>'))
             continue
@@ -955,17 +1064,17 @@ def render_report(report):
             evidence_html = '<pre>' + esc(json.dumps(item['evidence'], ensure_ascii=False, indent=2)) + '</pre>'
         rows.append((
                 item['title'],
-                '<details class="finding"><summary>' + esc(item['title']) +
-                ' <span class="chip">Needs review</span></summary><div class="finding-content"><div>' +
+                '<details class="finding"><summary><span>' + title +
+                ' <span class="chip">Needs review</span></span></summary><div class="finding-content"><div>' +
                 '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + endpoint_link + evidence_html +
                 '<p>' + esc(item['note']) + '</p><a href="' +
-                esc(item['artifact']) + '">Open HTTP evidence</a></div></div></details>'
+                esc(item['artifact']) + '">Open HTTP evidence</a>' + '</div></div></details>'
         ))
     body += ''.join(markup for _, markup in sorted(rows, key=lambda row: row[0].casefold())) if rows else '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
     body += '</section>'
     from scanner_report import detected_platforms, render_scanner_results, render_secret_exposures, robots_txt_url
     scanner_results = report.get('scanner_results', [])
-    body = render_scanner_results(scanner_results) + body + render_secret_exposures(scanner_results)
+    body = render_scanner_results(scanner_results) + body + render_owasp_coverage(report) + render_secret_exposures(scanner_results)
     if coverage := report.get('dom_js_coverage'):
         body += (
             '<details class="evidence-viewer supporting-files" id="supporting-files">'
