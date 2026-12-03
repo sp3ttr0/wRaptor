@@ -985,12 +985,6 @@ def owasp_check_category(name):
     return None
 
 
-def owasp_tag(category):
-    if not category:
-        return ''
-    return f' <span class="chip" title="{OWASP_2025[category]}">{category}:2025</span>'
-
-
 def render_owasp_coverage(report):
     coverage = {category: Counter() for category in OWASP_2025}
     for check in report['checks']:
@@ -1020,7 +1014,7 @@ def render_report(report):
     rows = []
     for f in sorted(checks, key=lambda finding: finding['check']):
         rows.append((f['check'], '<details class="finding" data-group="' + esc(f['group']) + '"><summary><span>' + esc(f['check']) +
-            owasp_tag(owasp_check_category(f['check'])) + '</span>' +
+            '</span>' +
             '</summary><div class="finding-content"><div data-field="sources"><h3>Tool / probe evidence</h3>' +
             render_sources(f.get('evidence_sources', []), compact=True) + '</div><div data-field="evidence"><h3>Evidence / limits</h3>' +
             ('' if any(source.get('raw_output') for source in f.get('evidence_sources', [])) and not any(source.get('tool') == 'WebRaptor HTTP collector (httpx)' for source in f.get('evidence_sources', [])) else
@@ -1033,7 +1027,7 @@ def render_report(report):
         body += '<div class="finding-controls" role="group" aria-label="Finding controls"><button type="button" id="expandAll" aria-controls="findings-summary" aria-label="Expand all findings" title="Expand all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 8 5-5 5 5M7 16l5 5 5-5M5 12h14"/></svg></button><button type="button" id="collapseAll" aria-controls="findings-summary" aria-label="Collapse all findings" title="Collapse all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 3 5 5 5-5M7 21l5-5 5 5M5 12h14"/></svg></button></div>'
     body += '</div><p class="group-intro">Review the evidence for each finding. Automated results may include false positives.</p>'
     for item in observations:
-        title = esc(item['title']) + owasp_tag(OWASP_OBSERVATIONS.get(item['title']))
+        title = esc(item['title'])
         if location := item.get('dom_location'):
             dom_details = ''.join(
                 '<li><strong>' + label + '</strong> <code>' + esc(location[key]) + '</code></li>'
@@ -1054,12 +1048,25 @@ def render_report(report):
             endpoint_link = ('<p>Endpoint <a href="' + esc(endpoint) +
                              '" target="_blank" rel="noopener noreferrer">' + esc(endpoint) + '</a></p>')
         locations = item['evidence'].get('HTML locations')
+        cookies = item['evidence'].get('Cookies') if item['title'] == 'Session cookie flags need review' else None
         if locations:
             response_url = report.get('http_url') or report['target']
             evidence_html = (
                 '<p><strong>Observed request URL</strong> <code>' + esc(response_url) + '</code></p>'
                 + render_reflection_locations(locations, response_url)
             )
+        elif cookies:
+            flag_labels = {
+                'Secure': 'Secure missing',
+                'HttpOnly': 'HttpOnly missing',
+                'SameSite': 'SameSite missing',
+                'Valid SameSite': 'SameSite has an unrecognized value',
+            }
+            evidence_html = '<ul>' + ''.join(
+                '<li><code>' + esc(cookie['Cookie name']) + '</code><ul>' +
+                ''.join('<li>' + esc(flag_labels.get(flag, flag)) + '</li>' for flag in cookie['Flags to review']) +
+                '</ul></li>' for cookie in cookies
+            ) + '</ul>'
         else:
             evidence_html = '<pre>' + esc(json.dumps(item['evidence'], ensure_ascii=False, indent=2)) + '</pre>'
         rows.append((
