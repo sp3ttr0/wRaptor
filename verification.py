@@ -1077,7 +1077,16 @@ def render_report(report):
                 '<p>' + esc(item['note']) + '</p><a href="' +
                 esc(item['artifact']) + '">Open HTTP evidence</a>' + '</div></div></details>'
         ))
-    body += ''.join(markup for _, markup in sorted(rows, key=lambda row: row[0].casefold())) if rows else '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
+    anchors = Counter()
+    for name, markup in sorted(rows, key=lambda row: row[0].casefold()):
+        slug = 'finding-' + re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
+        anchors[slug] += 1
+        anchor = f'{slug}-{anchors[slug]}'
+        body += markup.replace('<details ', f'<details id="{anchor}" ', 1).replace(
+            '<div class="finding-content">',
+            f'<div class="finding-content"><p><a href="#{anchor}">Link to this finding</a></p>', 1)
+    if not rows:
+        body += '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
     body += '</section>'
     from scanner_report import detected_platforms, render_scanner_results, render_secret_exposures, robots_txt_url
     scanner_results = report.get('scanner_results', [])

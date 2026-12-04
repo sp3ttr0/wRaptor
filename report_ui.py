@@ -2506,6 +2506,14 @@ THEME_SCRIPT = """(() => {
   button.addEventListener('click', () => apply(root.dataset.theme === 'dark' ? 'light' : 'dark'));
   const findings = document.getElementById('findings-summary');
   if (findings) {
+    function openLinkedFinding() {
+      const finding = document.getElementById(location.hash.slice(1));
+      if (finding && findings.contains(finding) && finding.matches('details.finding')) {
+        finding.open = true;
+      }
+    }
+    openLinkedFinding();
+    window.addEventListener('hashchange', openLinkedFinding);
     for (const [id, open] of [['expandAll', true], ['collapseAll', false]]) {
       const control = document.getElementById(id);
       if (control) control.addEventListener('click', () => {
