@@ -576,6 +576,74 @@ ERROR_DIAGNOSTICS = {
 }
 
 
+HTTP_VERSION_HEADER = re.compile(
+    r'\b(?P<product>Microsoft-IIS|Apache|nginx|LiteSpeed|Caddy|PHP|ASP\.NET(?: MVC)?|'
+    r'Express|OpenResty|Werkzeug|Python|Kestrel|Tomcat|Jetty|Cowboy)'
+    r'/(?P<version>\d+(?:\.\d+){1,4}(?:[-+][A-Za-z0-9.-]+)?)\b', re.IGNORECASE
+)
+
+
+# Curated upstream rules. A banner match is a review lead, including on backported builds.
+SOFTWARE_REFERENCES = {
+    'PHP upstream support': 'https://www.php.net/eol.php',
+    'Apache httpd 2.2 upstream support': 'https://httpd.apache.org/security/vulnerabilities_22.html',
+    'CVE-2024-4577': 'https://github.com/php/php-src/security/advisories/GHSA-3qgc-jrrr-25jv',
+}
+SOFTWARE_PRODUCTS = {'php': 'PHP', 'apache': 'Apache httpd'}
+
+
+def software_review(snapshot, scanner_results):
+    """Match only version evidence already collected for the successful HTTP endpoint."""
+    from scanner_report import whatweb_http_200
+
+    if snapshot.get('http_status') != 200 or snapshot.get('cross_origin_redirect') or snapshot.get('error'):
+        return []
+    detected = {}
+    for item in snapshot.get('passive_observations', []):
+        for banner in item['evidence'].get('Reported versions', []):
+            product = SOFTWARE_PRODUCTS.get(banner['Product'].lower())
+            if product:
+                detected.setdefault((product, banner['Version']), set()).add('HTTP ' + banner['Header'])
+
+    for item in scanner_results:
+        if item.get('module') != 'whatweb' or item.get('status') != 'completed' or item.get('truncated'):
+            continue
+        output = item['output'].split('\nHTTP Headers:', 1)[0]
+        urls = re.findall(r'^WhatWeb report for (\S+)[ \t]*\r?$', output, re.M)
+        if urls != [snapshot.get('http_url')] or not whatweb_http_200(output):
+            continue
+        blocks = re.split(r'^\[ ([^\n]+?) \][ \t]*\r?$', output, flags=re.M)
+        for name, details in zip(blocks[1::2], blocks[2::2]):
+            product = SOFTWARE_PRODUCTS.get(name.lower())
+            if product:
+                for version in re.findall(
+                        r'^[ \t]*Version[ \t]*:[ \t]*(\d{1,4}(?:\.\d{1,4}){2})(?:[ \t]+\(from [^\r\n]+\))?[ \t]*\r?$',
+                        details, re.M):
+                    detected.setdefault((product, version), set()).add('WhatWeb ' + product + ' plugin')
+
+    matches = []
+    php_unsupported = {(5, 6), *((7, minor) for minor in range(5)), (8, 0), (8, 1)}
+    php_fixed_patch = {(8, 1): 29, (8, 2): 20, (8, 3): 8}
+    for (product, version), sources in sorted(detected.items()):
+        if not re.fullmatch(r'\d{1,4}(?:\.\d{1,4}){2}', version):
+            continue
+        major, minor, patch = map(int, version.split('.'))
+        branch = (major, minor)
+        details = {'Product': product, 'Observed version': version, 'Sources': sorted(sources)}
+        if product == 'Apache httpd' and branch == (2, 2):
+            matches.append(dict(details, Match='Upstream support ended', Reference='Apache httpd 2.2 upstream support'))
+        if product != 'PHP':
+            continue
+        if branch in php_unsupported:
+            matches.append(dict(details, Match='Upstream support ended', Reference='PHP upstream support'))
+        fixed_patch = php_fixed_patch.get(branch)
+        if fixed_patch is not None and patch < fixed_patch:
+            matches.append(dict(details, Match='Advisory version match', Reference='CVE-2024-4577',
+                                **{'Affected range': f'{major}.{minor}.0 through {major}.{minor}.{fixed_patch - 1}',
+                                   'Conditions': 'Check for PHP-CGI on Windows and the affected code-page configuration.'}))
+    return matches
+
+
 def session_cookie_observations(headers):
     """Record flags from session-like cookies without retaining values."""
     observations = []
@@ -616,6 +684,18 @@ def passive_http_observations(response, body):
     if cookies:
         record('Session cookie flags need review', {'Cookies': cookies},
                'Review session cookie settings against the application’s HTTPS deployment and cross-site requirements.')
+
+    versions = []
+    for header in ('server', 'x-powered-by', 'x-aspnet-version', 'x-aspnetmvc-version'):
+        for value in response.headers.get_list(header):
+            versions.extend({'Header': header, 'Product': match['product'], 'Version': match['version']}
+                            for match in HTTP_VERSION_HEADER.finditer(value))
+            if header in ('x-aspnet-version', 'x-aspnetmvc-version') and re.fullmatch(r'\d+(?:\.\d+){1,4}', value.strip()):
+                versions.append({'Header': header, 'Product': 'ASP.NET MVC' if header == 'x-aspnetmvc-version'
+                                 else 'ASP.NET', 'Version': value.strip()})
+    if versions:
+        record('Version Disclosure', {'Reported versions': versions},
+               'Review whether response headers need to advertise product versions. These values are server-reported.')
 
     media_type = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
     if not (media_type.startswith('text/') or media_type == 'application/json' or media_type.endswith('+json')):
@@ -974,6 +1054,8 @@ OWASP_OBSERVATIONS = {
     'Filesystem error exposed': 'A10',
     'Application diagnostics exposed': 'A10',
     'Session cookie flags need review': 'A07',
+    'Version Disclosure': 'A02',
+    'Outdated and Vulnerable Software': 'A03',
 }
 
 
@@ -1049,7 +1131,18 @@ def render_report(report):
                              '" target="_blank" rel="noopener noreferrer">' + esc(endpoint) + '</a></p>')
         locations = item['evidence'].get('HTML locations')
         cookies = item['evidence'].get('Cookies') if item['title'] == 'Session cookie flags need review' else None
-        if locations:
+        if software := item['evidence'].get('Software matches'):
+            evidence_html = '<ul>' + ''.join(
+                '<li><strong>' + esc(match['Product']) + ' ' + esc(match['Observed version']) + '</strong> · ' +
+                esc(match['Match']) + '<ul>' +
+                '<li>Observed by ' + esc(', '.join(match['Sources'])) + '</li>' +
+                ''.join('<li>' + esc(match[key]) + '</li>' for key in ('Affected range', 'Conditions') if key in match) +
+                ('<li><a href="' + esc(SOFTWARE_REFERENCES[match['Reference']]) +
+                 '" target="_blank" rel="noopener noreferrer">' + esc(match['Reference']) + '</a></li>'
+                 if match['Reference'] in SOFTWARE_REFERENCES else '') + '</ul></li>'
+                for match in software
+            ) + '</ul>'
+        elif locations:
             response_url = report.get('http_url') or report['target']
             evidence_html = (
                 '<p><strong>Observed request URL</strong> <code>' + esc(response_url) + '</code></p>'
@@ -1075,7 +1168,8 @@ def render_report(report):
                 ' <span class="chip">Needs review</span></span></summary><div class="finding-content"><div>' +
                 '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + endpoint_link + evidence_html +
                 '<p>' + esc(item['note']) + '</p><a href="' +
-                esc(item['artifact']) + '">Open HTTP evidence</a>' + '</div></div></details>'
+                esc(item['artifact']) + '">' + ('Open redacted software evidence' if software else 'Open HTTP evidence') +
+                '</a></div></div></details>'
         ))
     anchors = Counter()
     for name, markup in sorted(rows, key=lambda row: row[0].casefold()):
@@ -1239,6 +1333,13 @@ def assess_target(target, args, folder, stop, run_command, redact, modules=()):
         dom_observations, report['dom_js_coverage'] = saved_dom_observations(args.dom_js, folder, redact)
         report.setdefault('passive_observations', []).extend(dom_observations)
     report['scanner_results'] = collect_scanner_results(modules, folder)
+    if software := software_review(snapshot, report['scanner_results']):
+        artifact = 'verification_software.json'
+        evidence = {'Software matches': software}
+        (folder / artifact).write_text(json.dumps(redact_tree(evidence, redact), indent=2), encoding='utf-8')
+        report.setdefault('passive_observations', []).append(dict(
+            title='Outdated and Vulnerable Software', http_status=200, artifact=artifact, evidence=evidence,
+            note='Confirm the installed build, vendor backports, and advisory conditions before treating a match as a vulnerability.'))
     report['status'] = ('cancelled' if stop.is_set() else
                         'incomplete' if any(c['status'] == 'unknown' for c in report['checks']) else 'completed')
     report = redact_tree(report, redact)
