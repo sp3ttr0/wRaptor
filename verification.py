@@ -597,7 +597,7 @@ def software_review(snapshot, scanner_results):
     from scanner_report import whatweb_http_200
 
     if snapshot.get('http_status') != 200 or snapshot.get('cross_origin_redirect') or snapshot.get('error'):
-        return []
+        return {}
     detected = {}
     for item in snapshot.get('passive_observations', []):
         for banner in item['evidence'].get('Reported versions', []):
@@ -641,7 +641,25 @@ def software_review(snapshot, scanner_results):
             matches.append(dict(details, Match='Advisory version match', Reference='CVE-2024-4577',
                                 **{'Affected range': f'{major}.{minor}.0 through {major}.{minor}.{fixed_patch - 1}',
                                    'Conditions': 'Check for PHP-CGI on Windows and the affected code-page configuration.'}))
-    return matches
+    if not matches:
+        return {}
+
+    mismatches = []
+    for product in sorted({match['Product'] for match in matches}):
+        by_version = {version: sorted(sources) for (name, version), sources in sorted(detected.items())
+                      if name == product}
+        whatweb = {version for version, sources in by_version.items()
+                   if any(source.startswith('WhatWeb ') for source in sources)}
+        headers = {version for version, sources in by_version.items()
+                   if any(source.startswith('HTTP ') for source in sources)}
+        if whatweb and headers and whatweb != headers:
+            mismatches.append({'Product': product, 'Observed versions': [
+                {'Version': version, 'Sources': sources} for version, sources in by_version.items()
+            ]})
+    evidence = {'Software matches': matches}
+    if mismatches:
+        evidence['Version mismatches'] = mismatches
+    return evidence
 
 
 def session_cookie_observations(headers):
@@ -1142,6 +1160,13 @@ def render_report(report):
                  if match['Reference'] in SOFTWARE_REFERENCES else '') + '</ul></li>'
                 for match in software
             ) + '</ul>'
+            for mismatch in item['evidence'].get('Version mismatches', []):
+                evidence_html += (
+                    '<p><strong>Version mismatch</strong> · WhatWeb and HTTP headers reported different versions of ' +
+                    esc(mismatch['Product']) + '.</p><ul>' +
+                    ''.join('<li>' + esc(version['Version']) + ' · ' + esc(', '.join(version['Sources'])) + '</li>'
+                            for version in mismatch['Observed versions']) + '</ul>'
+                )
         elif locations:
             response_url = report.get('http_url') or report['target']
             evidence_html = (
@@ -1333,9 +1358,8 @@ def assess_target(target, args, folder, stop, run_command, redact, modules=()):
         dom_observations, report['dom_js_coverage'] = saved_dom_observations(args.dom_js, folder, redact)
         report.setdefault('passive_observations', []).extend(dom_observations)
     report['scanner_results'] = collect_scanner_results(modules, folder)
-    if software := software_review(snapshot, report['scanner_results']):
+    if evidence := software_review(snapshot, report['scanner_results']):
         artifact = 'verification_software.json'
-        evidence = {'Software matches': software}
         (folder / artifact).write_text(json.dumps(redact_tree(evidence, redact), indent=2), encoding='utf-8')
         report.setdefault('passive_observations', []).append(dict(
             title='Outdated and Vulnerable Software', http_status=200, artifact=artifact, evidence=evidence,
