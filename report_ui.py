@@ -2506,13 +2506,13 @@ THEME_SCRIPT = """(() => {
   button.addEventListener('click', () => apply(root.dataset.theme === 'dark' ? 'light' : 'dark'));
   const findings = document.getElementById('findings-summary');
   if (findings) {
-    let linkedFinding = null;
     function openLinkedFinding() {
       const finding = document.getElementById(location.hash.slice(1));
       if (finding && findings.contains(finding) && finding.matches('details.finding')) {
-        if (linkedFinding && linkedFinding !== finding) linkedFinding.open = false;
+        findings.querySelectorAll('details.finding[open]').forEach(item => {
+          if (item !== finding) item.open = false;
+        });
         finding.open = true;
-        linkedFinding = finding;
       }
     }
     openLinkedFinding();
