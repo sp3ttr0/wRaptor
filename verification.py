@@ -1179,6 +1179,9 @@ def render_report(report):
                          esc(item['artifact']) + '">Open JavaScript evidence</a></div></div></details>'))
             continue
         endpoint = item.get('endpoint', '')
+        if not endpoint and item['title'] == 'Database error exposed':
+            observed_url = urlsplit(report.get('http_url') or report['target'])
+            endpoint = observed_url._replace(query='', fragment='').geturl()
         endpoint_link = ''
         if urlsplit(endpoint).scheme in ('http', 'https') and urlsplit(endpoint).hostname:
             endpoint_link = ('<p>Endpoint <a href="' + esc(endpoint) +
@@ -1209,6 +1212,11 @@ def render_report(report):
                 '<p><strong>Observed request URL</strong> <code>' + esc(response_url) + '</code></p>'
                 + render_reflection_locations(locations, response_url)
             )
+        elif item['title'] == 'Database error exposed':
+            evidence_html = '<p><strong>Matched database error indicators</strong></p><ul>' + ''.join(
+                '<li><code>' + esc(marker) + '</code></li>'
+                for marker in item['evidence'].get('Matched response markers', [])
+            ) + '</ul><p>Parameter attribution is unavailable from the response alone.</p>'
         elif cookies:
             flag_labels = {
                 'Secure': 'Secure missing',
