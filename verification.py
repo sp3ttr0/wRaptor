@@ -1135,6 +1135,8 @@ OWASP_OBSERVATIONS = {
     'Possible DOM-Based Cross-Site Scripting (XSS)': 'A05',
     'Query input reflected in response': 'A05',
     'Database error exposed': 'A10',
+    'SQL Injection': 'A05',
+    'Stored Cross-Site Scripting (XSS)': 'A05',
     'Filesystem error exposed': 'A10',
     'Application diagnostics exposed': 'A10',
     'Stack Trace Error Information Disclosure': 'A10',
@@ -1229,6 +1231,27 @@ def render_report(report):
         review_badge = (
             '' if item['title'] in DIRECT_HTTP_OBSERVATIONS else ' <span class="chip">Needs Review</span>'
         )
+        if source_review := item.get('source_review'):
+            details = ''.join(
+                '<dt>' + label + '</dt><dd><code>' + esc(source_review[key]) + '</code></dd>'
+                for key, label in (('endpoint', 'Endpoint'), ('parameter', 'Parameter'), ('location', 'Source Location'))
+                if source_review.get(key)
+            )
+            excerpts = ''.join(
+                '<h3>' + esc(excerpt['file']) + '</h3><pre class="source-excerpt"><code>' +
+                '\n'.join(
+                    '<mark>' + esc(f"{line['number']:>4}  {line['text']}") + '</mark>'
+                    if line.get('highlight') else esc(f"{line['number']:>4}  {line['text']}")
+                    for line in excerpt['lines']
+                ) + '</code></pre>'
+                for excerpt in source_review.get('excerpts', [])
+            )
+            rows.append((item['title'],
+                         '<details class="finding"><summary><span>' + title + review_badge +
+                         '</span></summary><div class="finding-content"><div><dl>' + details +
+                         '</dl>' + excerpts + '<p>' + esc(item['note']) + '</p><a href="' + esc(item['artifact']) +
+                         '">Open redacted source evidence</a></div></div></details>'))
+            continue
         if location := item.get('dom_location'):
             dom_details = ''.join(
                 '<li><strong>' + label + '</strong> <code>' + esc(location[key]) + '</code></li>'
