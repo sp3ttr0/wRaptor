@@ -449,17 +449,25 @@ class Page(HTMLParser):
         super().__init__()
         self.meta_csp = []
         self.in_head = False
+        self.in_form = False
+        self.has_password_form = False
 
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
         if tag == 'head':
             self.in_head = True
+        if tag == 'form':
+            self.in_form = True
+        if tag == 'input' and self.in_form and (attrs.get('type') or '').lower() == 'password':
+            self.has_password_form = True
         if tag == 'meta' and self.in_head and attrs.get('http-equiv', '').lower() == 'content-security-policy' and attrs.get('content'):
             self.meta_csp.append(attrs['content'])
 
     def handle_endtag(self, tag):
         if tag == 'head':
             self.in_head = False
+        if tag == 'form':
+            self.in_form = False
 
 
 class ReflectionContexts(HTMLParser):
@@ -559,7 +567,9 @@ def collect_http(target, args, stop):
                 page.feed(body.decode(response.encoding or 'utf-8', errors='replace'))
             s['meta_csp'] = page.meta_csp
             if not s.get('cross_origin_redirect'):
-                s['passive_observations'] = passive_http_observations(response, body)
+                s['passive_observations'] = passive_http_observations(
+                    response, body, page=page, truncated=truncated,
+                    anonymous=not args.headers and not response.request.headers.get('cookie'))
     except (httpx.HTTPError, ValueError, UnicodeError) as exc:
         s['error'] = type(exc).__name__
     return s
@@ -569,12 +579,14 @@ SESSION_COOKIE_NAME = re.compile(
     r'(?:__Host-|__Secure-)?(?:PHPSESSID|JSESSIONID|ASP\.NET_SessionId|connect\.sid|'
     r'laravel_session|session(?:id|[._-](?:id|token))?|sid)', re.IGNORECASE
 )
-ERROR_DIAGNOSTICS = {
+STACK_TRACE_MARKERS = {
     'Python traceback': re.compile(r'Traceback \(most recent call last\):', re.I),
     'PHP exception stack trace': re.compile(r'Stack trace:\s*(?:<[^>]+>\s*)*#0', re.I),
-    'Framework debug page': re.compile(r'Werkzeug Debugger|Django technical 500 response', re.I),
+    'Java exception stack trace': re.compile(
+        r'(?:Exception|Error):[^\r\n<]*(?:\s|<[^>]+>)+at [\w.$]+\([^)]*\.java:\d+\)', re.I),
 }
-
+DEBUG_PAGE_MARKER = re.compile(r'Werkzeug Debugger|Django technical 500 response', re.I)
+CAPTCHA_MARKER = re.compile(r'captcha|turnstile|cf-challenge|arkose|funcaptcha', re.I)
 
 HTTP_VERSION_HEADER = re.compile(
     r'\b(?P<product>Microsoft-IIS|Apache|nginx|LiteSpeed|Caddy|PHP|ASP\.NET(?: MVC)?|'
@@ -683,7 +695,7 @@ def session_cookie_observations(headers):
     return observations
 
 
-def passive_http_observations(response, body):
+def passive_http_observations(response, body, *, page=None, anonymous=False, truncated=False):
     observations = []
 
     def record(title, evidence, note):
@@ -720,6 +732,13 @@ def passive_http_observations(response, body):
         return observations
     text = body.decode(response.encoding or 'utf-8', errors='replace')
     normalized_text = text.lower()
+    if media_type == 'text/html' and response.status_code == 200:
+        if (anonymous and page is not None and page.has_password_form
+                and re.search(r'<(?:title|h1)\b[^>]*>\s*(?:log\s*in|sign\s*in)\b', text, re.I)
+                and not truncated and not CAPTCHA_MARKER.search(text)):
+            record('Lack of CAPTCHA',
+                   {'Observed': 'Login form with a password input and no recognizable CAPTCHA markers'},
+                   'Review whether this login needs additional abuse protection. A CAPTCHA can appear after failed attempts, and other controls may apply.')
     try:
         parameters = parse_qsl(urlsplit(str(response.url)).query, max_num_fields=128)
     except ValueError:
@@ -748,10 +767,13 @@ def passive_http_observations(response, body):
         if matches:
             record(title, {'Matched response markers': matches},
                    'Review application error handling. Diagnostic text can also appear in ordinary page content.')
-    diagnostic_types = [name for name, pattern in ERROR_DIAGNOSTICS.items() if pattern.search(text)]
-    if diagnostic_types:
-        record('Application diagnostics exposed', {'Diagnostic types': diagnostic_types},
-               'Review whether the response reveals internal errors. Return a generic error to clients and keep diagnostics in server logs.')
+    traces = [name for name, pattern in STACK_TRACE_MARKERS.items() if pattern.search(text)]
+    if traces:
+        record('Stack Trace Error Information Disclosure', {'Matched stack trace types': traces},
+               'Return a generic error to clients and keep stack traces in server logs.')
+    if DEBUG_PAGE_MARKER.search(text):
+        record('Application diagnostics exposed', {'Diagnostic types': ['Framework debug page']},
+               'Disable public debug pages and keep diagnostics in server logs.')
     return observations
 
 
@@ -1071,6 +1093,8 @@ OWASP_OBSERVATIONS = {
     'Database error exposed': 'A10',
     'Filesystem error exposed': 'A10',
     'Application diagnostics exposed': 'A10',
+    'Stack Trace Error Information Disclosure': 'A10',
+    'Lack of CAPTCHA': 'A07',
     'Session cookie flags need review': 'A07',
     'Version Disclosure': 'A02',
     'Outdated and Vulnerable Software': 'A03',
@@ -1107,6 +1131,13 @@ def render_owasp_coverage(report):
             '</ul></div></details>')
 
 
+FINDING_DISPLAY_TITLES = {
+    'Session cookie flags need review': 'Cookie Missing Security Flags (Secure, HttpOnly, SameSite)',
+    'Broad CORS origin policy': 'Cross-Origin Resource Sharing (CORS) Misconfiguration',
+    'Lack of CAPTCHA': 'Lack Of CAPTCHA',
+}
+
+
 def render_report(report):
     esc = lambda value: html.escape(str(value))
     checks = [enrich_finding(finding) for finding in report['checks']
@@ -1127,7 +1158,7 @@ def render_report(report):
         body += '<div class="finding-controls" role="group" aria-label="Finding controls"><button type="button" id="expandAll" aria-controls="findings-summary" aria-label="Expand all findings" title="Expand all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 8 5-5 5 5M7 16l5 5 5-5M5 12h14"/></svg></button><button type="button" id="collapseAll" aria-controls="findings-summary" aria-label="Collapse all findings" title="Collapse all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 3 5 5 5-5M7 21l5-5 5 5M5 12h14"/></svg></button></div>'
     body += '</div><p class="group-intro">Review the evidence for each finding. Automated results may include false positives.</p>'
     for item in observations:
-        title = esc(item['title'])
+        title = esc(FINDING_DISPLAY_TITLES.get(item['title'], item['title']))
         if location := item.get('dom_location'):
             dom_details = ''.join(
                 '<li><strong>' + label + '</strong> <code>' + esc(location[key]) + '</code></li>'
