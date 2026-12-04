@@ -448,6 +448,10 @@ class Page(HTMLParser):
     def __init__(self):
         super().__init__()
         self.meta_csp = []
+        self.forms = {}
+        self.file_inputs = []
+        self.form_attributes = None
+        self.base_href = None
         self.in_head = False
         self.in_form = False
         self.has_password_form = False
@@ -456,8 +460,15 @@ class Page(HTMLParser):
         attrs = dict(attributes)
         if tag == 'head':
             self.in_head = True
+        if tag == 'base' and self.base_href is None and attrs.get('href') is not None:
+            self.base_href = attrs['href']
         if tag == 'form':
             self.in_form = True
+            self.form_attributes = attrs
+            if attrs.get('id'):
+                self.forms.setdefault(attrs['id'], attrs)
+        if tag == 'input' and (attrs.get('type') or '').lower() == 'file' and 'disabled' not in attrs:
+            self.file_inputs.append((attrs, self.form_attributes))
         if tag == 'input' and self.in_form and (attrs.get('type') or '').lower() == 'password':
             self.has_password_form = True
         if tag == 'meta' and self.in_head and attrs.get('http-equiv', '').lower() == 'content-security-policy' and attrs.get('content'):
@@ -469,6 +480,30 @@ class Page(HTMLParser):
         if tag == 'form':
             self.in_form = False
 
+            self.form_attributes = None
+
+
+    def upload_fields(self, url):
+        """Describe observed file controls without retaining values or action query strings."""
+        page_url = str(url.copy_with(query=None, fragment=None))
+        fields = []
+        for control, parent in self.file_inputs:
+            form = self.forms.get(control['form']) if 'form' in control else parent
+            endpoint = 'Unavailable'
+            if form is not None:
+                action = (form.get('action') or '').strip()
+                try:
+                    destination = urlsplit(urljoin(urljoin(str(url), self.base_href or ''), action) if action else page_url)
+                    if destination.scheme in ('http', 'https') and destination.hostname and '@' not in destination.netloc:
+                        endpoint = destination._replace(query='', fragment='').geturl()
+                except ValueError:
+                    pass
+            types = [token for value in (control.get('accept') or '').split(',')
+                     if re.fullmatch(r'\.[a-zA-Z0-9][a-zA-Z0-9.+_-]*|[a-zA-Z0-9!#$&^_.+-]+/(?:[a-zA-Z0-9!#$&^_.+-]+|\*)',
+                                     token := value.strip()) and len(token) <= 128]
+            fields.append({'Form endpoint': endpoint, 'File parameter': (control.get('name') or 'Not declared')[:128],
+                           'Declared file types': list(dict.fromkeys(types))})
+        return fields
 
 class ReflectionContexts(HTMLParser):
     """Locate existing query values in HTML without retaining response snippets."""
@@ -739,6 +774,11 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
             record('Lack of CAPTCHA',
                    {'Observed': 'Login form with a password input and no recognizable CAPTCHA markers'},
                    'Review whether this login needs additional abuse protection. A CAPTCHA can appear after failed attempts, and other controls may apply.')
+    if media_type == 'text/html' and response.status_code == 200:
+        if page is not None and (uploads := page.upload_fields(response.url)):
+            record('File Upload Functionality Detected',
+                   {'Page URL': str(response.url.copy_with(query=None, fragment=None)), 'File fields': uploads},
+                   'Review server-side file validation, storage, and access controls. Declared types are browser hints.')
     try:
         parameters = parse_qsl(urlsplit(str(response.url)).query, max_num_fields=128)
     except ValueError:
@@ -1113,6 +1153,17 @@ def owasp_check_category(name):
     return None
 
 
+DIRECT_HTTP_OBSERVATIONS = {
+    'Apache Server-Status Available',
+    'Default IIS Page',
+    'Directory Listing',
+    'File Upload Functionality Detected',
+    'phpinfo() Page Found',
+    'Session cookie flags need review',
+    'Version Disclosure',
+}
+
+
 def render_owasp_coverage(report):
     coverage = {category: Counter() for category in OWASP_2025}
     for check in report['checks']:
@@ -1122,11 +1173,12 @@ def render_owasp_coverage(report):
             coverage[category]['inconclusive' if status == 'unknown' else 'checked'] += 1
     for item in report.get('passive_observations', []):
         if category := OWASP_OBSERVATIONS.get(item['title']):
-            coverage[category]['needs review'] += 1
+            status = 'observed' if item['title'] in DIRECT_HTTP_OBSERVATIONS else 'needs review'
+            coverage[category][status] += 1
     rows = []
     for category, name in OWASP_2025.items():
         counts = coverage[category]
-        status = ' · '.join(f'{counts[key]} {key}' for key in ('checked', 'inconclusive', 'needs review')
+        status = ' · '.join(f'{counts[key]} {key}' for key in ('checked', 'inconclusive', 'observed', 'needs review')
                             if counts[key]) or 'Not assessed'
         rows.append(f'<li><strong>{category} {name}</strong> · {status}</li>')
     return ('<details class="evidence-viewer" id="owasp-coverage"><summary>OWASP Top 10:2025 coverage</summary>'
@@ -1141,6 +1193,14 @@ FINDING_DISPLAY_TITLES = {
     'Broad CORS origin policy': 'Cross-Origin Resource Sharing (CORS) Misconfiguration',
     'Lack of CAPTCHA': 'Lack Of CAPTCHA',
 }
+
+
+def capitalize_finding_title(title):
+    """Capitalize display words while preserving acronyms and function names."""
+    title = FINDING_DISPLAY_TITLES.get(title, title).removeprefix('Possible ')
+    return re.sub(r"\b[^\W\d_][\w]*(?:\(\))?",
+                  lambda match: match[0] if match[0].endswith('()') else match[0][0].upper() + match[0][1:],
+                  title)
 
 
 def render_report(report):
@@ -1158,12 +1218,17 @@ def render_report(report):
             '</p><p class="muted">' + esc(f['context']) + '</p></div></div></details>'))
     observations = report.get('passive_observations', [])
     count = len(checks) + len(observations)
-    body = '<section class="finding-group scanner-section" id="findings-summary"><div class="findings-header"><h2>Findings Summary <span class="finding-count" aria-label="' + str(len(checks)) + ' verified, ' + str(len(observations)) + ' need review">' + str(count) + '</span></h2>'
+    observed = sum(item['title'] in DIRECT_HTTP_OBSERVATIONS for item in observations)
+    count_label = f'{len(checks)} verified, {observed} observed, {len(observations) - observed} need review'
+    body = '<section class="finding-group scanner-section" id="findings-summary"><div class="findings-header"><h2>Findings Summary <span class="finding-count" aria-label="' + count_label + '">' + str(count) + '</span></h2>'
     if count:
         body += '<div class="finding-controls" role="group" aria-label="Finding controls"><button type="button" id="expandAll" aria-controls="findings-summary" aria-label="Expand all findings" title="Expand all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 8 5-5 5 5M7 16l5 5 5-5M5 12h14"/></svg></button><button type="button" id="collapseAll" aria-controls="findings-summary" aria-label="Collapse all findings" title="Collapse all findings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 3 5 5 5-5M7 21l5-5 5 5M5 12h14"/></svg></button></div>'
     body += '</div><p class="group-intro">Review the evidence for each finding. Automated results may include false positives.</p>'
     for item in observations:
-        title = esc(FINDING_DISPLAY_TITLES.get(item['title'], item['title']))
+        title = esc(capitalize_finding_title(item['title']))
+        review_badge = (
+            '' if item['title'] in DIRECT_HTTP_OBSERVATIONS else ' <span class="chip">Needs Review</span>'
+        )
         if location := item.get('dom_location'):
             dom_details = ''.join(
                 '<li><strong>' + label + '</strong> <code>' + esc(location[key]) + '</code></li>'
@@ -1174,7 +1239,7 @@ def render_report(report):
                 dom_details += '<li><strong>Via</strong> <code>' + esc(' → '.join(location['via'])) + '</code></li>'
             rows.append((item['title'],
                          '<details class="finding"><summary><span>' + title +
-                         ' <span class="chip">Needs review</span></span></summary><div class="finding-content"><div><ul>' +
+                         review_badge + '</span></summary><div class="finding-content"><div><ul>' +
                          dom_details + '</ul><p>' + esc(item['note']) + '</p><a href="' +
                          esc(item['artifact']) + '">Open JavaScript evidence</a></div></div></details>'))
             continue
@@ -1212,6 +1277,17 @@ def render_report(report):
                 '<p><strong>Observed request URL</strong> <code>' + esc(response_url) + '</code></p>'
                 + render_reflection_locations(locations, response_url)
             )
+        elif uploads := item['evidence'].get('File fields'):
+            evidence_html = '<p><strong>Page URL</strong> <code>' + esc(item['evidence']['Page URL']) + '</code></p>'
+            for field in uploads:
+                evidence_html += '<ul>' + ''.join(
+                    '<li><strong>' + label + '</strong> <code>' + esc(value) + '</code></li>'
+                    for label, value in (
+                        ('Form Endpoint', field['Form endpoint']),
+                        ('File Parameter', field['File parameter']),
+                        ('Declared File Types', ', '.join(field['Declared file types']) or 'Not declared'),
+                    )
+                ) + '</ul>'
         elif item['title'] == 'Database error exposed':
             evidence_html = '<p><strong>Matched database error indicators</strong></p><ul>' + ''.join(
                 '<li><code>' + esc(marker) + '</code></li>'
@@ -1234,7 +1310,7 @@ def render_report(report):
         rows.append((
                 item['title'],
                 '<details class="finding"><summary><span>' + title +
-                ' <span class="chip">Needs review</span></span></summary><div class="finding-content"><div>' +
+                review_badge + '</span></summary><div class="finding-content"><div>' +
                 '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + endpoint_link + evidence_html +
                 '<p>' + esc(item['note']) + '</p><a href="' +
                 esc(item['artifact']) + '">' + ('Open redacted software evidence' if software else 'Open HTTP evidence') +
