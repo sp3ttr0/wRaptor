@@ -758,8 +758,12 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
                'Review the rendering context and escaping. The evidence records exact matches without retaining parameter values.')
 
     for title, signatures in (
-        ('Database error exposed', ('SQLSTATE[', 'Unclosed quotation mark after the character string',
-                                    'You have an error in your SQL syntax', 'sqlite3.OperationalError:')),
+        ('Database error exposed', (
+            'SQLSTATE[', 'Unclosed quotation mark after the character string',
+            'You have an error in your SQL syntax', 'sqlite3.OperationalError:',
+            'unterminated quoted string at or near', 'org.postgresql.util.PSQLException:',
+            'ORA-00933: SQL command not properly ended', 'ORA-01756: quoted string not properly terminated',
+        )),
         ('Filesystem error exposed', ('FileNotFoundError: [Errno 2]', 'PermissionError: [Errno 13]',
                                       'failed to open stream:', 'java.io.FileNotFoundException:')),
     ):
@@ -1132,6 +1136,7 @@ def render_owasp_coverage(report):
 
 
 FINDING_DISPLAY_TITLES = {
+    'Database error exposed': 'Database Error Exposed',
     'Session cookie flags need review': 'Cookie Missing Security Flags (Secure, HttpOnly, SameSite)',
     'Broad CORS origin policy': 'Cross-Origin Resource Sharing (CORS) Misconfiguration',
     'Lack of CAPTCHA': 'Lack Of CAPTCHA',
