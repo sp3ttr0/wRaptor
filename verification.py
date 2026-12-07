@@ -770,6 +770,12 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
     if not (media_type.startswith('text/') or media_type == 'application/json' or media_type.endswith('+json')):
         return observations
     text = body.decode(response.encoding or 'utf-8', errors='replace')
+    if not truncated and (media_type == 'application/json' or media_type.endswith('+json')):
+        from discovery import sensitive_json_paths
+        if fields := sensitive_json_paths(text):
+            record('Sensitive Data in API Responses',
+                   {'Endpoint': str(response.url.copy_with(query=None, fragment=None)), 'Field paths': fields},
+                   'Review whether the caller needs these fields. The evidence records field paths only.')
     normalized_text = text.lower()
     if media_type == 'text/html' and response.status_code == 200:
         if (anonymous and page is not None and page.has_password_form
@@ -1304,6 +1310,12 @@ def render_report(report):
             evidence_html = (
                 '<p><strong>Observed request URL</strong> <code>' + esc(response_url) + '</code></p>'
                 + render_reflection_locations(locations, response_url)
+            )
+        elif fields := item['evidence'].get('Field paths'):
+            evidence_html = (
+                '<p><strong>Endpoint</strong> <code>' + esc(item['evidence']['Endpoint']) + '</code></p>'
+                '<p><strong>Sensitive field paths</strong></p><ul>' +
+                ''.join('<li><code>' + esc(field) + '</code></li>' for field in fields) + '</ul>'
             )
         elif uploads := item['evidence'].get('File fields'):
             evidence_html = '<p><strong>Page URL</strong> <code>' + esc(item['evidence']['Page URL']) + '</code></p>'

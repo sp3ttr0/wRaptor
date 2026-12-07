@@ -70,6 +70,34 @@ def secret_matches(text):
     return list(unique.values())
 
 
+def sensitive_json_paths(text):
+    """Return JSON Pointer paths for likely secrets, without retaining field values."""
+    try:
+        document = json.loads(text)
+    except (ValueError, RecursionError):
+        return []
+
+    paths = []
+    pending = [(document, '')]
+    while pending and len(paths) < 100:
+        value, path = pending.pop()
+        if isinstance(value, dict):
+            for key, item in reversed(value.items()):
+                field = '[redacted key]' if secret_matches(key) else key
+                field = field.replace('~', '~0').replace('/', '~1')
+                pending.append((item, f'{path}/{field}'))
+        elif isinstance(value, list):
+            pending.extend((item, f'{path}/{index}') for index, item in reversed(list(enumerate(value))))
+        elif path and isinstance(value, str) and value and not PLACEHOLDER.search(value):
+            field = path.rsplit('/', 1)[-1]
+            normalized = re.sub(r'[_-]', '', field).lower()
+            if (normalized in {'passwordhash', 'resetpasswordtoken', 'passwordresettoken', 'resettoken'}
+                    or (re.fullmatch(SECRET_NAME, field, re.I) and contextual_candidate(field, value))
+                    or secret_matches(value)):
+                paths.append(path)
+    return list(dict.fromkeys(paths))
+
+
 class SecretMask:
     """Keep detected values only in memory and mask their encoded variants."""
     def __init__(self):
