@@ -720,8 +720,12 @@ def session_cookie_observations(headers):
             continue
         flags = {key.strip().lower(): value.strip().lower()
                  for attribute in attributes for key, _, value in [attribute.partition('=')]}
-        missing = [flag for flag in ('Secure', 'HttpOnly') if flag.lower() not in flags]
+        missing = []
         same_site = flags.get('samesite')
+        if 'secure' not in flags:
+            missing.append('SameSite=None without Secure' if same_site == 'none' else 'Secure')
+        if 'httponly' not in flags:
+            missing.append('HttpOnly')
         if same_site not in ('lax', 'strict', 'none'):
             missing.append('SameSite' if same_site is None else 'Valid SameSite')
         cookie = {'Cookie name': name, 'Flags to review': missing}
