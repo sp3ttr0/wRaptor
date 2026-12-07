@@ -345,6 +345,7 @@ def render_secret_exposures(results):
 def render_scanner_results(results):
     esc = lambda value: html.escape(str(value), quote=True)
     sections = []
+    tabs = []
     for key, title, description in TOOLS:
         item = next((r for r in results if r.get('module') == key), {})
         if key == 'ffuf' and not item:
@@ -397,5 +398,17 @@ def render_scanner_results(results):
             meta += ' · ' + str(item['duration_seconds']) + ' seconds'
         if item.get('reused'):
             meta += ' · reused output'
-        sections.append('<section class="scanner-section scanner-collapsible" id="scanner-' + key + '"><details class="scanner-disclosure"><summary><div class="scanner-heading"><div><h2>' + title + '</h2><p>' + description + '</p></div>' + ('<span class="chip">' + esc(meta) + '</span>' if status != 'completed' else '') + '</div></summary><div class="scanner-body">' + content + ('<details class="scanner-artifacts"><summary>Source artifacts</summary><div>' + '<br>'.join(links) + '</div></details>' if links else '') + '</div></details></section>')
-    return '<div class="scanner-results">' + ''.join(sections) + '</div>'
+        panel_id = 'scanner-' + key
+        tab_id = panel_id + '-tab'
+        tabs.append(f'<button type="button" role="tab" id="{tab_id}" aria-controls="{panel_id}">{esc(title)}</button>')
+        sections.append(
+            f'<section class="scanner-panel" id="{panel_id}"><div class="scanner-heading"><div>'
+            f'<h2>{esc(title)}</h2><p>{esc(description)}</p></div>'
+            + ('<span class="chip">' + esc(meta) + '</span>' if status != 'completed' else '')
+            + '</div><div class="scanner-body">' + content
+            + ('<details class="scanner-artifacts"><summary>Source artifacts</summary><div>' +
+               '<br>'.join(links) + '</div></details>' if links else '')
+            + '</div></section>'
+        )
+    return ('<div class="scanner-results"><div role="tablist" aria-label="Scanner results" '
+            'class="scanner-tabs" hidden>' + ''.join(tabs) + '</div><div class="scanner-section scanner-panel-frame">' + ''.join(sections) + '</div></div>')
