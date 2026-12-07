@@ -741,6 +741,16 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
         observations.append(dict(title=title, evidence=evidence, note=note,
                                  http_status=response.status_code))
 
+    advertised_methods = list(dict.fromkeys(
+        method for value in response.headers.get_list('allow') for token in value.split(',')
+        if re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", method := token.strip())
+    ))
+    if advertised_methods:
+        record('Advertised HTTP Methods',
+               {'Route': response.url.path, 'Response status': response.status_code,
+                'Advertised methods': advertised_methods},
+               'Methods listed in the Allow response header. Authorization for each method requires separate review.')
+
     origin = response.headers.get('access-control-allow-origin', '').strip()
     credentials = response.headers.get('access-control-allow-credentials', '').strip()
     if origin in ('*', 'null'):
@@ -1160,6 +1170,7 @@ def owasp_check_category(name):
 
 
 DIRECT_HTTP_OBSERVATIONS = {
+    'Advertised HTTP Methods',
     'Apache Server-Status Available',
     'Default IIS Page',
     'Directory Listing',
@@ -1303,6 +1314,11 @@ def render_report(report):
             evidence_html = (
                 '<p><strong>Observed request URL</strong> <code>' + esc(response_url) + '</code></p>'
                 + render_reflection_locations(locations, response_url)
+            )
+        elif methods := item['evidence'].get('Advertised methods'):
+            evidence_html = (
+                '<p><strong>Route</strong> <code>' + esc(item['evidence']['Route']) + '</code></p>'
+                '<p><strong>Advertised methods</strong> <code>' + esc(', '.join(methods)) + '</code></p>'
             )
         elif uploads := item['evidence'].get('File fields'):
             evidence_html = '<p><strong>Page URL</strong> <code>' + esc(item['evidence']['Page URL']) + '</code></p>'
