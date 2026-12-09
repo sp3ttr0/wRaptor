@@ -739,7 +739,8 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
 
     def record(title, evidence, note):
         observations.append(dict(title=title, evidence=evidence, note=note,
-                                 http_status=response.status_code))
+                                 http_status=response.status_code,
+                                 observed_url=str(response.url.copy_with(query=None, fragment=None))))
 
     origin = response.headers.get('access-control-allow-origin', '').strip()
     credentials = response.headers.get('access-control-allow-credentials', '').strip()
@@ -1215,13 +1216,30 @@ def capitalize_finding_title(title):
                   title)
 
 
+def finding_page_url(value):
+    """Return a browser-safe page URL without credentials or query data."""
+    try:
+        url = urlsplit(value)
+        if url.scheme in ('http', 'https') and url.hostname and url.username is None:
+            return url._replace(query='', fragment='').geturl()
+    except ValueError:
+        pass
+    return ''
+
+
 def render_report(report):
     esc = lambda value: html.escape(str(value))
     checks = [enrich_finding(finding) for finding in report['checks']
               if finding.get('status') == 'found' and finding.get('verified') is True]
     rows = []
+    http_page = report.get('http_url') or report['target']
     for f in sorted(checks, key=lambda finding: finding['check']):
-        rows.append((f['check'], '<details class="finding" data-group="' + esc(f['group']) + '"><summary><span>' + esc(f['check']) +
+        observed_url = next((entry['url'] for entry in f['evidence']
+                             if isinstance(entry, dict) and entry.get('url')), '')
+        if not observed_url and any(source.get('tool') == 'WebRaptor HTTP collector (httpx)'
+                                    for source in f.get('evidence_sources', [])):
+            observed_url = http_page
+        rows.append((f['check'], observed_url, '<details class="finding" data-group="' + esc(f['group']) + '"><summary><span>' + esc(f['check']) +
             '</span>' +
             '</summary><div class="finding-content"><div data-field="sources"><h3>Tool / probe evidence</h3>' +
             render_sources(f.get('evidence_sources', []), compact=True) + '</div><div data-field="evidence"><h3>Evidence / limits</h3>' +
@@ -1257,7 +1275,7 @@ def render_report(report):
                 ) + '</code></pre>'
                 for excerpt in source_review.get('excerpts', [])
             )
-            rows.append((item['title'],
+            rows.append((item['title'], source_review.get('endpoint', ''),
                          '<details class="finding"><summary><span>' + title + review_badge +
                          '</span></summary><div class="finding-content"><div><dl>' + details +
                          '</dl>' + excerpts + '<p>' + esc(item['note']) + '</p><a href="' + esc(item['artifact']) +
@@ -1271,20 +1289,14 @@ def render_report(report):
             )
             if location.get('via'):
                 dom_details += '<li><strong>Via</strong> <code>' + esc(' → '.join(location['via'])) + '</code></li>'
-            rows.append((item['title'],
+            rows.append((item['title'], '',
                          '<details class="finding"><summary><span>' + title +
                          review_badge + '</span></summary><div class="finding-content"><div><ul>' +
                          dom_details + '</ul><p>' + esc(item['note']) + '</p><a href="' +
                          esc(item['artifact']) + '">Open JavaScript evidence</a></div></div></details>'))
             continue
-        endpoint = item.get('endpoint', '')
-        if not endpoint and item['title'] == 'Database error exposed':
-            observed_url = urlsplit(report.get('http_url') or report['target'])
-            endpoint = observed_url._replace(query='', fragment='').geturl()
-        endpoint_link = ''
-        if urlsplit(endpoint).scheme in ('http', 'https') and urlsplit(endpoint).hostname:
-            endpoint_link = ('<p>Endpoint <a href="' + esc(endpoint) +
-                             '" target="_blank" rel="noopener noreferrer">' + esc(endpoint) + '</a></p>')
+        observed_url = (item.get('observed_url') or item.get('endpoint')
+                        or item['evidence'].get('Page URL') or item['evidence'].get('Endpoint') or http_page)
         locations = item['evidence'].get('HTML locations')
         cookies = item['evidence'].get('Cookies') if item['title'] == 'Session cookie flags need review' else None
         if software := item['evidence'].get('Software matches'):
@@ -1348,22 +1360,26 @@ def render_report(report):
         else:
             evidence_html = '<pre>' + esc(json.dumps(item['evidence'], ensure_ascii=False, indent=2)) + '</pre>'
         rows.append((
-                item['title'],
+                item['title'], observed_url,
                 '<details class="finding"><summary><span>' + title +
                 review_badge + '</span></summary><div class="finding-content"><div>' +
-                '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + endpoint_link + evidence_html +
+                '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + evidence_html +
                 '<p>' + esc(item['note']) + '</p><a href="' +
                 esc(item['artifact']) + '">' + ('Open redacted software evidence' if software else 'Open HTTP evidence') +
                 '</a></div></div></details>'
         ))
     anchors = Counter()
-    for name, markup in sorted(rows, key=lambda row: row[0].casefold()):
+    for name, observed_url, markup in sorted(rows, key=lambda row: row[0].casefold()):
         slug = 'finding-' + re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
         anchors[slug] += 1
         anchor = f'{slug}-{anchors[slug]}'
-        body += markup.replace('<details ', f'<details id="{anchor}" ', 1).replace(
-            '<div class="finding-content">',
-            f'<div class="finding-content"><p><a href="#{anchor}">Link to this finding</a></p>', 1)
+        markup = markup.replace('<details ', f'<details id="{anchor}" ', 1)
+        if url := finding_page_url(observed_url):
+            markup = markup.replace(
+                '<div class="finding-content">',
+                '<div class="finding-content"><p><a href="' + esc(url) +
+                '" target="_blank" rel="noopener noreferrer">Open location in web app</a></p>', 1)
+        body += markup
     if not rows:
         body += '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
     body += '</section>'
@@ -1523,6 +1539,7 @@ def assess_target(target, args, folder, stop, run_command, redact, modules=()):
         (folder / artifact).write_text(json.dumps(redact_tree(evidence, redact), indent=2), encoding='utf-8')
         report.setdefault('passive_observations', []).append(dict(
             title='Outdated and Vulnerable Software', http_status=200, artifact=artifact, evidence=evidence,
+            observed_url=finding_page_url(snapshot['http_url']),
             note='Confirm the installed build, vendor backports, and advisory conditions before treating a match as a vulnerability.'))
     report['status'] = ('cancelled' if stop.is_set() else
                         'incomplete' if any(c['status'] == 'unknown' for c in report['checks']) else 'completed')
