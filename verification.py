@@ -974,7 +974,7 @@ def render_raw_link(source):
 def render_sources(sources, compact=False):
     blocks = []
     for source in sources:
-        tool = html.escape(str(source.get('tool', 'Unrecorded source')))
+        tool = html.escape(str(source.get('tool', 'Unrecorded source')).replace('WebRaptor ', 'wRaptor ', 1))
         artifact = source.get('artifact')
         link = ''
         if isinstance(artifact, str) and not Path(artifact).is_absolute() and '..' not in Path(artifact).parts:
@@ -996,7 +996,7 @@ def render_sources(sources, compact=False):
         raw = sorted(selected.values(), key=lambda source: (source.get('tool') != 'testssl', source.get('tool') != 'sslscan'))
         viewers = []
         for index, source in enumerate(raw):
-            tool = html.escape(str(source.get('tool', 'Scanner')))
+            tool = html.escape(str(source.get('tool', 'Scanner')).replace('WebRaptor ', 'wRaptor ', 1))
             viewers.append('<details class="evidence-viewer"' + (' open' if index == 0 else '') +
                            '><summary>' + tool + ' · Raw evidence</summary><div class="evidence-body">' +
                            '<div class="evidence-toolbar"><span>' + html.escape(str(source.get('status', 'captured'))) +
@@ -1195,7 +1195,7 @@ def render_owasp_coverage(report):
                             if counts[key]) or 'Not assessed'
         rows.append(f'<li><strong>{category} {name}</strong> · {status}</li>')
     return ('<details class="evidence-viewer" id="owasp-coverage"><summary>OWASP Top 10:2025 coverage</summary>'
-            '<div class="evidence-body"><p>Counts apply to individual WebRaptor checks and observations. '
+            '<div class="evidence-body"><p>Counts apply to individual wRaptor checks and observations. '
             'Each category covers risks beyond the checks shown here.</p><ul>' + ''.join(rows) +
             '</ul></div></details>')
 
@@ -1395,7 +1395,7 @@ def render_report(report):
         body += ''.join('<li><a href="' + esc(entry['artifact']) + '">' + esc(entry['file']) +
                         '</a> · ' + esc(entry['status']) + '</li>' for entry in coverage)
         body += '</ul></div></details>'
-    return page('WebRaptor Web Application Security Assessment Report', body, report['target'],
+    return page('wRaptor Web Application Security Assessment Report', body, report['target'],
                 {'Server': report.get('server', 'Not recorded'), 'HTTP response': report.get('http_status'),
                  'CMS / Framework': detected_platforms(scanner_results),
                  'HTTP URL': report.get('http_url') if report.get('http_url') != report['target'] else None,

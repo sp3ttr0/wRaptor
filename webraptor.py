@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 # ===============================================================
-# webraptor - Automated Web App Scanning Script
+# wRaptor - Automated Web App Scanning Script
 # ---------------------------------------------------------------
 # Author: Howell King Jr. | Github: https://github.com/sp3ttr0
 # ===============================================================
@@ -57,7 +57,7 @@ def print_banner():
     ⠀⠀⠀⠀⠀⠀⢰⣟⢻⠋⢿⠭⠋⡾⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⢴⣿⣰⠀⡎⠣⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
     ⠀⠀⠀⠀⠀⠀⠈⣉⡙⠒⢚⣒⠚⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠙⣿⡧⠻⠤⠿⡷⠀ {Style.BRIGHT} by sp3ttr0⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
     
-        webraptor 🦖 — Hunt Smarter, Not Harder
+        wRaptor 🦖 — Hunt Smarter, Not Harder
     """
     print(f"{Fore.CYAN}{banner}{Style.RESET_ALL}")
 
@@ -172,7 +172,7 @@ def read_headers(args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description='WebRaptor — scan web applications and generate evidence-based HTML/JSON reports.',
+        description='wRaptor — scan web applications and generate evidence-based HTML/JSON reports.',
         allow_abbrev=False, add_help=False,
         formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(prog, width=96, max_help_position=30),
         epilog="""Examples:
@@ -826,7 +826,7 @@ class Progress:
                 if width < 8:
                     return title[:width]
                 return left + ('─ ' + title + ' ').ljust(width - 2, '─')[:width - 2] + right
-            visible = [(edge('WEBRAPTOR · SCANNER PROGRESS', '┌', '┐'), Fore.LIGHTBLUE_EX)]
+            visible = [(edge('wRaptor · SCANNER PROGRESS', '┌', '┐'), Fore.LIGHTBLUE_EX)]
             colors = {'running': Fore.LIGHTBLUE_EX, 'completed': Fore.GREEN, 'reused': Fore.GREEN,
                       'incomplete': Fore.YELLOW, 'failed': Fore.RED, 'timed_out': Fore.RED, 'cancelled': Fore.YELLOW,
                       'skipped': Fore.YELLOW, 'not_applicable': Fore.YELLOW, 'stale': Fore.YELLOW}
@@ -885,7 +885,7 @@ def print_completion(results, batch_folder, elapsed, cancelled=False, manifest_p
     duration = (f'{hours}h ' if hours else '') + (f'{minutes}m ' if minutes or hours else '') + f'{seconds}s'
     emit('')
     emit('─' * width, Fore.LIGHTBLUE_EX)
-    emit('  WEBRAPTOR · ' + title.split(' · ')[0], tone)
+    emit('  wRaptor · ' + title.split(' · ')[0], tone)
     emit(f'  Completed targets  {complete}/{len(results)}    Elapsed  {duration}')
     if complete != len(results) or cancelled:
         emit('  Partial results saved. Review scanner evidence and logs.', Fore.YELLOW)
@@ -915,7 +915,7 @@ def print_completion(results, batch_folder, elapsed, cancelled=False, manifest_p
         emit('  ' + str(manifest))
     emit('')
     emit('  Hunt Smarter, Not Harder.', Fore.LIGHTBLUE_EX)
-    emit('  WebRaptor is exiting.', tone)
+    emit('  wRaptor is exiting.', tone)
     emit('')
 
 
@@ -1489,7 +1489,7 @@ def report_html(summary):
     body += '<h2>Scanner modules and source artifacts</h2><div class="panel"><table><thead><tr><th>Module</th><th>Status</th><th>Seconds</th><th>Findings</th><th>Details</th><th>Tool evidence</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>'
     body += '<h2>Nuclei scanner matches</h2><p class="muted">Scanner matches require validation. Tool-provided risk ratings remain in raw source data; this report assigns no risk ratings.</p><div class="panel"><table><thead><tr><th>Tool</th><th>Template</th><th>Name</th><th>Location</th></tr></thead><tbody>' + ''.join(findings) + '</tbody></table></div>'
     body += '<p><a href="summary.json">JSON summary</a> · <a href="scan.log">Scan log</a></p>'
-    return page('WebRaptor Web Application Security Assessment Report', body, summary['target'],
+    return page('wRaptor Web Application Security Assessment Report', body, summary['target'],
                 {'Server': verification.get('server', 'Not recorded'), 'Started': summary['started_at'],
                  'HTTP response': summary.get('probe', {}).get('http_status'),
                  'Effective URL': summary.get('effective_target')})
@@ -1631,13 +1631,13 @@ def write_batch(folder, batch_id, results):
             '<div class="toc-footer"><span>Each entry links to its saved report.</span>'
             '<a href="summary.json">Download JSON summary</a></div></section>')
     from report_ui import page
-    (folder / 'report.html').write_text(page('WebRaptor Web Application Security Assessment Report', body, batch_id), encoding='utf-8')
+    (folder / 'report.html').write_text(page('wRaptor Web Application Security Assessment Report', body, batch_id), encoding='utf-8')
 
 
 def main(argv=None):
     args = parse_args(argv)
     if os.name != 'posix':
-        print('WebRaptor currently requires Linux or macOS.', file=sys.stderr)
+        print('wRaptor currently requires Linux or macOS.', file=sys.stderr)
         return 1
     if args.check_tools:
         return check_tools(args)

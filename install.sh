@@ -3,12 +3,12 @@
 set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
-log() { printf '\n[WebRaptor] %s\n' "$*"; }
-die() { printf '\n[WebRaptor] ERROR: %s\n' "$*" >&2; exit 1; }
+log() { printf '\n[wRaptor] %s\n' "$*"; }
+die() { printf '\n[wRaptor] ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
 Usage: ./install.sh
-Installs WebRaptor dependencies on Kali Linux or Parrot OS, installs Nuclei
+Installs wRaptor dependencies on Kali Linux or Parrot OS, installs Nuclei
 templates, then runs --check-tools for all nine modules without scanning.
 APT operations use sudo when needed. Python packages and upstream fallback
 binaries are installed in this project's .venv/.tools directories.
@@ -266,7 +266,7 @@ if [[ $EUID != 0 ]]; then
     SUDO=(sudo)
     sudo -v
 fi
-trap 'printf "\n[WebRaptor] Installation stopped at line %s (exit %s). Fix the reported error and rerun ./install.sh.\n" "$LINENO" "$?" >&2' ERR
+trap 'printf "\n[wRaptor] Installation stopped at line %s (exit %s). Fix the reported error and rerun ./install.sh.\n" "$LINENO" "$?" >&2' ERR
 export PATH="$SCRIPT_DIR/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 log "Installing dependencies on ${PRETTY_NAME:-$ID}"
