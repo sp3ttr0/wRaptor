@@ -1216,6 +1216,16 @@ def render_owasp_coverage(report):
 
 
 FINDING_DISPLAY_TITLES = {
+    'Strict Transport Security Not Implemented': 'Strict Transport Security Header Not Implemented',
+    'Content Security Policy Not Implemented': 'Content Security Policy Header Not Implemented',
+    'X-Content-Type-Options Not Implemented': 'X-Content-Type-Options Header Not Implemented',
+    'Referrer Policy Not Implemented': 'Referrer Policy Header Not Implemented',
+    'Permissions Policy Not Implemented': 'Permissions Policy Header Not Implemented',
+    'Cross-Origin-Opener-Policy (COOP) Not Implemented': 'Cross-Origin-Opener-Policy (COOP) Header Not Implemented',
+    'Cross-Origin-Resource-Policy (CORP) Not Implemented': 'Cross-Origin-Resource-Policy (CORP) Header Not Implemented',
+    'Cross-Origin-Embedder-Policy (COEP) Not Implemented': 'Cross-Origin-Embedder-Policy (COEP) Header Not Implemented',
+    'X-Frame-Options Found (Deprecated)': 'X-Frame-Options Header Found (Deprecated)',
+    'X-XSS-Protection Found (Deprecated)': 'X-XSS-Protection Header Found (Deprecated)',
     'Database error exposed': 'Database Error Exposed',
     'Session cookie flags need review': 'Cookie Missing Security Flags (Secure, HttpOnly, SameSite)',
     'Broad CORS origin policy': 'Cross-Origin Resource Sharing (CORS) Misconfiguration',
@@ -1254,7 +1264,7 @@ def render_report(report):
         if not observed_url and any(source.get('tool') == 'WebRaptor HTTP collector (httpx)'
                                     for source in f.get('evidence_sources', [])):
             observed_url = http_page
-        rows.append((f['check'], observed_url, '<details class="finding" data-group="' + esc(f['group']) + '"><summary><span>' + esc(f['check']) +
+        rows.append((f['check'], observed_url, '<details class="finding" data-group="' + esc(f['group']) + '"><summary><span>' + esc(FINDING_DISPLAY_TITLES.get(f['check'], f['check'])) +
             '</span>' +
             '</summary><div class="finding-content"><div data-field="sources"><h3>Tool / probe evidence</h3>' +
             render_sources(f.get('evidence_sources', []), compact=True) + '</div><div data-field="evidence"><h3>Evidence / limits</h3>' +
