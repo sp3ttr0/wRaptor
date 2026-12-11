@@ -2500,24 +2500,30 @@ THEME_SCRIPT = """(() => {
     });
     const selectFromHash = () => {
       const index = panels.findIndex(panel => '#' + panel.id === location.hash);
-      if (index >= 0) select(index);
+      select(index >= 0 ? index : 0);
+    };
+    const activate = index => {
+      if (tabs[index].getAttribute('aria-selected') === 'true') return;
+      const hash = '#' + panels[index].id;
+      if (location.hash !== hash) history.pushState(null, '', hash);
+      select(index);
     };
     tabs.forEach((tab, index) => {
       panels[index].setAttribute('role', 'tabpanel');
       panels[index].setAttribute('aria-labelledby', tab.id);
       panels[index].tabIndex = 0;
-      tab.addEventListener('click', () => select(index));
+      tab.addEventListener('click', () => activate(index));
       tab.addEventListener('keydown', event => {
         const next = {ArrowLeft: (index + tabs.length - 1) % tabs.length,
                       ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1}[event.key];
         if (next === undefined) return;
         event.preventDefault();
-        select(next);
+        activate(next);
         tabs[next].focus();
       });
     });
-    select(0);
     selectFromHash();
+    window.addEventListener('popstate', selectFromHash);
     window.addEventListener('hashchange', selectFromHash);
     tablist.hidden = false;
   });
