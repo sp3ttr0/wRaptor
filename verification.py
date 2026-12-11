@@ -1316,9 +1316,13 @@ def render_report(report):
         if screenshot := item.get('screenshot'):
             artifact = screenshot.get('artifact')
             if artifact in ('verification_page.png', 'evidence/verification/verification_page.png'):
-                screenshot_html = ('<p><a href="' + esc(artifact) +
-                                   '" target="_blank" rel="noopener noreferrer">Open webpage screenshot</a>'
-                                   ' · Offline capture of the observed response</p>')
+                screenshot_html = (
+                    '<figure class="finding-screenshot"><img src="' + esc(artifact) +
+                    '" width="1280" height="900" loading="lazy" decoding="async" alt="' +
+                    title + ' webpage screenshot"><figcaption><a href="' + esc(artifact) +
+                    '" target="_blank" rel="noopener noreferrer">Open webpage screenshot (full size)</a>'
+                    ' · Offline capture of the observed response</figcaption></figure>'
+                )
             elif screenshot.get('note'):
                 screenshot_html = '<p class="muted">' + esc(screenshot['note']) + '</p>'
         locations = item['evidence'].get('HTML locations')
