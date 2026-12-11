@@ -1317,9 +1317,10 @@ def render_report(report):
             artifact = screenshot.get('artifact')
             if artifact in ('verification_page.png', 'evidence/verification/verification_page.png'):
                 screenshot_html = (
-                    '<figure class="finding-screenshot"><img src="' + esc(artifact) +
+                    '<figure class="finding-screenshot"><a href="' + esc(artifact) +
+                    '" target="_blank" rel="noopener noreferrer"><img src="' + esc(artifact) +
                     '" width="1280" height="900" loading="lazy" decoding="async" alt="' +
-                    title + ' webpage screenshot"><figcaption><a href="' + esc(artifact) +
+                    title + ' webpage screenshot (opens full size)"></a><figcaption><a href="' + esc(artifact) +
                     '" target="_blank" rel="noopener noreferrer">Open webpage screenshot (full size)</a>'
                     ' · Offline capture of the observed response</figcaption></figure>'
                 )
