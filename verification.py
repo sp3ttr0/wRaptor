@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
+SCREENSHOT_FINDINGS = {'Lack of CAPTCHA', 'Publicly Exposed Administrative Interface'}
 MAX_BODY = 2 * 1024 * 1024
 
 
@@ -599,12 +600,16 @@ def collect_http(target, args, stop):
                      server=response.headers.get('server') or 'Not disclosed')
             page = Page()
             if 'html' in response.headers.get('content-type', '').lower():
-                page.feed(body.decode(response.encoding or 'utf-8', errors='replace'))
+                document = body.decode(response.encoding or 'utf-8', errors='replace')
+                page.feed(document)
             s['meta_csp'] = page.meta_csp
             if not s.get('cross_origin_redirect'):
                 s['passive_observations'] = passive_http_observations(
                     response, body, page=page, truncated=truncated,
                     anonymous=not args.headers and not response.request.headers.get('cookie'))
+                if (not truncated
+                        and any(item['title'] in SCREENSHOT_FINDINGS for item in s['passive_observations'])):
+                    s['screenshot_html'] = document
     except (httpx.HTTPError, ValueError, UnicodeError) as exc:
         s['error'] = type(exc).__name__
     return s
@@ -779,6 +784,15 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
                    'Review whether the caller needs these fields. The evidence records field paths only.')
     normalized_text = text.lower()
     if media_type == 'text/html' and response.status_code == 200:
+        if anonymous and re.search(
+                r'<h1\b[^>]*>\s*(?:admin(?:istration)? dashboard|administration panel)\s*</h1>', text, re.I
+        ) and re.search(
+                r'<(?:a|button)\b[^>]*>\s*(?:manage users|user management|system settings)\s*</(?:a|button)>',
+                text, re.I):
+            record('Publicly Exposed Administrative Interface',
+                   {'Matched markers': ['Administrative heading', 'Administration control'],
+                    'Request': 'GET without custom headers or session cookies'},
+                   'Review whether anonymous visitors should see this interface and whether its actions enforce authorization.')
         if (anonymous and page is not None and page.has_password_form
                 and re.search(r'<(?:title|h1)\b[^>]*>\s*(?:log\s*in|sign\s*in)\b', text, re.I)
                 and not truncated and not CAPTCHA_MARKER.search(text)):
@@ -1151,6 +1165,7 @@ OWASP_OBSERVATIONS = {
     'Filesystem error exposed': 'A10',
     'Application diagnostics exposed': 'A10',
     'Stack Trace Error Information Disclosure': 'A10',
+    'Publicly Exposed Administrative Interface': 'A01',
     'Lack of CAPTCHA': 'A07',
     'Session cookie flags need review': 'A07',
     'Version Disclosure': 'A02',
@@ -1297,6 +1312,15 @@ def render_report(report):
             continue
         observed_url = (item.get('observed_url') or item.get('endpoint')
                         or item['evidence'].get('Page URL') or item['evidence'].get('Endpoint') or http_page)
+        screenshot_html = ''
+        if screenshot := item.get('screenshot'):
+            artifact = screenshot.get('artifact')
+            if artifact in ('verification_page.png', 'evidence/verification/verification_page.png'):
+                screenshot_html = ('<p><a href="' + esc(artifact) +
+                                   '" target="_blank" rel="noopener noreferrer">Open webpage screenshot</a>'
+                                   ' · Offline capture of the observed response</p>')
+            elif screenshot.get('note'):
+                screenshot_html = '<p class="muted">' + esc(screenshot['note']) + '</p>'
         locations = item['evidence'].get('HTML locations')
         cookies = item['evidence'].get('Cookies') if item['title'] == 'Session cookie flags need review' else None
         if software := item['evidence'].get('Software matches'):
@@ -1366,7 +1390,7 @@ def render_report(report):
                 '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + evidence_html +
                 '<p>' + esc(item['note']) + '</p><a href="' +
                 esc(item['artifact']) + '">' + ('Open redacted software evidence' if software else 'Open HTTP evidence') +
-                '</a></div></div></details>'
+                '</a>' + screenshot_html + '</div></div></details>'
         ))
     anchors = Counter()
     for name, observed_url, markup in sorted(rows, key=lambda row: row[0].casefold()):
@@ -1509,6 +1533,36 @@ def attach_sources(finding, snapshot, folder, modules):
 
 
 
+def capture_page_screenshot(document, folder):
+    """Render the captured HTML without page scripts or network access."""
+    try:
+        from playwright.sync_api import Error, sync_playwright
+    except ImportError:
+        return None, 'Install Playwright and Chromium to capture page screenshots.'
+
+    filename = 'verification_page.png'
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(timeout=15000)
+            try:
+                context = browser.new_context(offline=True, java_script_enabled=False,
+                                              service_workers='block', viewport={'width': 1280, 'height': 900})
+                context.route('**/*', lambda route: route.abort())
+                tab = context.new_page()
+                policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+                meta = '<meta http-equiv="Content-Security-Policy" content="' + html.escape(policy) + '">'
+                tab.set_content(meta + document, wait_until='domcontentloaded', timeout=5000)
+                if tab.url != 'about:blank':
+                    return None, 'The captured document attempted to navigate.'
+                image = tab.screenshot(timeout=5000)
+            finally:
+                browser.close()
+        (folder / filename).write_bytes(image)
+    except (Error, OSError):
+        return None, 'The offline screenshot could not be captured. Check the Playwright Chromium installation.'
+    return filename, ''
+
+
 def assess_target(target, args, folder, stop, run_command, redact, modules=()):
     """Run fresh verification inside a normal target workflow, including resume."""
     snapshot = collect_http(target, args, stop)
@@ -1530,6 +1584,11 @@ def assess_target(target, args, folder, stop, run_command, redact, modules=()):
         report['passive_observations'] = [
             dict(item, artifact='verification_http.json') for item in snapshot['passive_observations']
         ]
+        if (document := snapshot.get('screenshot_html')) and not stop.is_set():
+            artifact, note = capture_page_screenshot(redact(document), folder)
+            for item in report['passive_observations']:
+                if item['title'] in SCREENSHOT_FINDINGS:
+                    item['screenshot'] = {'artifact': artifact, 'note': note}
     if getattr(args, 'dom_js', None) and not stop.is_set():
         dom_observations, report['dom_js_coverage'] = saved_dom_observations(args.dom_js, folder, redact)
         report.setdefault('passive_observations', []).extend(dom_observations)

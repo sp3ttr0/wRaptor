@@ -8,6 +8,8 @@ results/
 output/
 outputs/
 reports/
+screenshots/
+verification_page.png
 logs/
 *.log
 

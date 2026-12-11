@@ -86,6 +86,15 @@ Module names: `curl`, `whatweb`, `nikto`, `waybackurls`, `ffuf`, `katana`, `nucl
 
 Open `report.html` inside the target's run folder under `results/`. Keep the `data/`, `evidence/`, and `logs/` folders together with the report.
 
+For optional screenshot evidence, install Playwright and Chromium in the active environment:
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+```
+
+When these tools are available, eligible findings automatically link to a PNG of the captured anonymous response. Offline rendering includes inline styling and embedded images. Pages that depend on JavaScript or external assets may look different.
+
 ## Disclaimer
 
 Only scan systems you own or have permission to test. Automated findings may be incomplete or false positives; review the evidence before acting. Do not share secrets or private scan results.
