@@ -54,3 +54,4 @@ id_ed25519
 
 # Runtime-only distribution
 tests/
+skills/

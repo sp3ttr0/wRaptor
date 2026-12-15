@@ -453,6 +453,8 @@ class Page(HTMLParser):
         self.in_form = False
         self.has_password_form = False
         self.forms = {}
+        self.form_records = []
+        self.current_form_record = None
         self.file_inputs = []
         self.form_attributes = None
         self.base_href = None
@@ -467,10 +469,19 @@ class Page(HTMLParser):
         if tag == 'form':
             self.in_form = True
             self.form_attributes = attrs
+            self.current_form_record = {'attributes': attrs, 'fields': []}
+            self.form_records.append(self.current_form_record)
             if attrs.get('id'):
                 self.forms.setdefault(attrs['id'], attrs)
         if tag == 'input' and (attrs.get('type') or '').lower() == 'file' and 'disabled' not in attrs:
             self.file_inputs.append((attrs, self.form_attributes))
+        if tag in {'input', 'select', 'textarea', 'button'} and self.in_form and self.current_form_record is not None:
+            name = (attrs.get('name') or '').strip()
+            if name:
+                self.current_form_record['fields'].append({
+                    'name': name[:128],
+                    'type': (attrs.get('type') or tag).strip().lower()[:32],
+                })
         if tag == 'input' and self.in_form and (attrs.get('type') or '').lower() == 'password':
             self.has_password_form = True
         if tag == 'meta' and self.in_head and attrs.get('http-equiv', '').lower() == 'content-security-policy' and attrs.get('content'):
@@ -486,6 +497,7 @@ class Page(HTMLParser):
         if tag == 'form':
             self.in_form = False
             self.form_attributes = None
+            self.current_form_record = None
 
 
     def upload_fields(self, url):
@@ -509,6 +521,27 @@ class Page(HTMLParser):
             fields.append({'Form endpoint': endpoint, 'File parameter': (control.get('name') or 'Not declared')[:128],
                            'Declared file types': list(dict.fromkeys(types))})
         return fields
+
+    def form_descriptions(self, url):
+        """Describe forms for passive workflow review without retaining field values."""
+        page_url = str(url.copy_with(query=None, fragment=None))
+        descriptions = []
+        for record in self.form_records:
+            attrs = record.get('attributes', {})
+            action = (attrs.get('action') or '').strip()
+            endpoint = page_url
+            try:
+                destination = urlsplit(urljoin(urljoin(str(url), self.base_href or ''), action) if action else page_url)
+                if destination.scheme in ('http', 'https') and destination.hostname and '@' not in destination.netloc:
+                    endpoint = destination._replace(query='', fragment='').geturl()
+            except ValueError:
+                pass
+            descriptions.append({
+                'Form endpoint': endpoint,
+                'Method': (attrs.get('method') or 'GET').strip().upper()[:12],
+                'Field names': list(dict.fromkeys(field['name'] for field in record.get('fields', []))),
+            })
+        return descriptions
 
 
 class ReflectionContexts(HTMLParser):
@@ -712,6 +745,34 @@ STACK_TRACE_MARKERS = {
 DEBUG_PAGE_MARKER = re.compile(r'Werkzeug Debugger|Django technical 500 response', re.I)
 CAPTCHA_MARKER = re.compile(r'captcha|turnstile|cf-challenge|arkose|funcaptcha', re.I)
 
+# These are review heuristics, not proof of authorization flaws. Values are
+# deliberately classified rather than copied into evidence.
+OBJECT_PARAMETER = re.compile(
+    r'^(?:id|uid|user[_-]?id|account[_-]?id|profile[_-]?id|order[_-]?id|invoice[_-]?id|'
+    r'document[_-]?id|file[_-]?id|record[_-]?id|message[_-]?id|resource[_-]?id)$', re.I)
+OBJECT_PATH = re.compile(
+    r'/(?:users?|accounts?|profiles?|orders?|invoices?|documents?|files?|records?|messages?|resources?)/'
+    r'(?P<value>[0-9]{1,18}|[0-9a-f]{8}-[0-9a-f-]{27,36})(?:/|$)', re.I)
+BUSINESS_FIELD = re.compile(
+    r'^(?:amount|balance|coupon|discount|is[_-]?admin|limit|permission|price|quantity|qty|'
+    r'role|state|status|step|total|transfer|approval|approve|confirm|return[_-]?url|redirect|next)$', re.I)
+BUSINESS_MARKER = re.compile(
+    r'\b(?:checkout|confirm(?:ation)?|finali[sz]e|payment|review order|step\s+[1-9]|submit order|'
+    r'approve|transfer|refund|shipping|billing)\b', re.I)
+GRAPHQL_ROUTE = re.compile(r'/(?:api/)?graphql(?:/|$)', re.I)
+API_ROUTE = re.compile(r'/(?:api|rest)(?:/|$)', re.I)
+API_DOC_ROUTE = re.compile(r'/(?:api/)?(?:openapi(?:\.json|\.ya?ml)?|swagger(?:\.json|\.ya?ml)?|api-docs|swagger-ui|redoc)(?:/|$)', re.I)
+GRAPHQL_SOURCE = re.compile(r'(?i)(?:/|https?://)[^\s"\'<>]{0,160}graphql(?:/|\b)')
+
+
+def classify_object_reference(value):
+    value = str(value)
+    if re.fullmatch(r'[0-9]{1,18}', value):
+        return 'numeric object identifier'
+    if re.fullmatch(r'[0-9a-f]{8}-[0-9a-f-]{27,36}', value, re.I):
+        return 'UUID object identifier'
+    return 'opaque object identifier'
+
 HTTP_VERSION_HEADER = re.compile(
     r'\b(?P<product>Microsoft-IIS|Apache|nginx|LiteSpeed|Caddy|PHP|ASP\.NET(?: MVC)?|'
     r'Express|OpenResty|Werkzeug|Python|Kestrel|Tomcat|Jetty|Cowboy)'
@@ -857,9 +918,18 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
                'Review whether response headers need to advertise product versions. These values are server-reported.')
 
     media_type = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
-    if not (media_type.startswith('text/') or media_type == 'application/json' or media_type.endswith('+json')):
+    if not (media_type.startswith('text/') or media_type in ('application/javascript', 'application/x-javascript')
+            or media_type == 'application/json' or media_type.endswith('+json')):
         return observations
     text = body.decode(response.encoding or 'utf-8', errors='replace')
+    json_document = None
+    if not truncated and (media_type == 'application/json' or media_type.endswith('+json')):
+        try:
+            candidate = json.loads(text)
+            if isinstance(candidate, dict):
+                json_document = candidate
+        except (TypeError, ValueError, RecursionError):
+            json_document = None
     if not truncated and (media_type == 'application/json' or media_type.endswith('+json')):
         from discovery import sensitive_json_paths
         if fields := sensitive_json_paths(text):
@@ -867,6 +937,82 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
                    {'Endpoint': str(response.url.copy_with(query=None, fragment=None)), 'Field paths': fields},
                    'Review whether the caller needs these fields. The evidence records field paths only.')
     normalized_text = text.lower()
+    try:
+        response_path = urlsplit(str(response.url)).path or '/'
+    except ValueError:
+        response_path = '/'
+    endpoint = str(response.url.copy_with(query=None, fragment=None))
+    request_context = 'anonymous GET' if anonymous else 'GET with supplied request headers'
+
+    # GraphQL and API checks are intentionally passive. They only classify
+    # what the captured response already reveals; no introspection query,
+    # endpoint enumeration, mutation, or authorization test is performed.
+    graphql_markers = []
+    if GRAPHQL_ROUTE.search(response_path):
+        graphql_markers.append('GraphQL route')
+    if isinstance(json_document, dict) and any(key in json_document for key in ('extensions', '__schema', '__type', '__typename')):
+        graphql_markers.append('GraphQL response fields')
+    if media_type in ('text/html', 'application/javascript', 'application/x-javascript') and GRAPHQL_SOURCE.search(text):
+        graphql_markers.append('GraphQL path in response source')
+    graphql_detected = bool(graphql_markers)
+    if response.status_code == 200 and graphql_detected:
+        record('GraphQL Endpoint Observed — Schema Exposure Review', {
+            'Endpoint': endpoint,
+            'Content type': media_type,
+            'Matched markers': graphql_markers,
+            'Request context': request_context,
+        }, 'A GraphQL endpoint or response was observed. Review authentication, authorization, query limits, and schema exposure; this passive check did not issue a GraphQL query.')
+
+        introspection_markers = [marker for marker in ('__schema', '__type')
+                                if re.search(r'(?<![A-Za-z0-9_])' + re.escape(marker) + r'(?![A-Za-z0-9_])', text)]
+        if introspection_markers:
+            record('GraphQL Schema Exposure Observed', {
+                'Endpoint': endpoint,
+                'Schema markers': introspection_markers,
+                'Request context': request_context,
+            }, 'Schema or introspection markers were present in the captured response. Confirm whether this exposure is intended for the requesting audience.')
+
+        graphql_error_markers = []
+        if re.search(r'Traceback \(most recent call last\):|Stack trace:|(?:Exception|Error):', text, re.I):
+            graphql_error_markers.append('Stack trace or exception marker')
+        if re.search(r'SQLSTATE\[|PDOException|sqlite3\.OperationalError|ORA-\d+|PSQLException|database error', text, re.I):
+            graphql_error_markers.append('Database error marker')
+        if graphql_error_markers:
+            record('GraphQL Error Details Exposed', {
+                'Endpoint': endpoint,
+                'Error markers': graphql_error_markers,
+                'Request context': request_context,
+            }, 'GraphQL error details may disclose implementation or database information. The report records marker categories only; raw error text remains in the saved evidence artifact.')
+
+    api_doc_markers = []
+    if API_DOC_ROUTE.search(response_path):
+        api_doc_markers.append('API documentation route')
+    if isinstance(json_document, dict) and any(key in json_document for key in ('openapi', 'swagger', 'paths')):
+        api_doc_markers.append('OpenAPI or Swagger document fields')
+    if media_type == 'text/html' and re.search(r'\b(?:swagger\s*ui|redoc)\b', normalized_text):
+        api_doc_markers.append('Swagger UI or Redoc marker')
+    if response.status_code == 200 and api_doc_markers:
+        formats = []
+        if any('OpenAPI' in marker for marker in api_doc_markers):
+            formats.append('OpenAPI/Swagger')
+        if any('Swagger UI' in marker for marker in api_doc_markers):
+            formats.append('Swagger UI/Redoc')
+        record('API Documentation Observed — Authorization Review', {
+            'Endpoint': endpoint,
+            'Format': formats or ['API documentation'],
+            'Matched markers': api_doc_markers,
+            'Request context': request_context,
+        }, 'API documentation was reachable in the captured response. Review whether it should be public and whether documented operations enforce authorization.')
+
+    api_route = bool(API_ROUTE.search(response_path))
+    if response.status_code == 200 and api_route and not graphql_detected and not api_doc_markers:
+        record('API Endpoint Observed — Authorization Review', {
+            'Endpoint': endpoint,
+            'Content type': media_type,
+            'Matched markers': ['API or REST route', 'JSON response' if json_document is not None else 'Captured API response'],
+            'Request context': request_context,
+        }, 'An API or REST endpoint was observed in a successful response. Review authentication, authorization, and whether the returned fields are appropriate for this caller.')
+
     if response.status_code == 200:
         status_html = media_type == 'text/html' and re.search(
             r'<(?:title|h1)\b[^>]*>\s*Apache Server Status\b', text, re.I
@@ -930,6 +1076,44 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
     # value for reflection checks to avoid matching common one-character IDs.
     parameter_names = sorted({name for name, _ in query_parameters if name.strip()})[:32]
     parameters = [(name, value) for name, value in query_parameters if len(value.strip()) >= 4]
+
+    object_references = []
+    object_parameters = []
+    for name, value in query_parameters:
+        if OBJECT_PARAMETER.fullmatch(name.strip()) and re.fullmatch(r'[0-9]{1,18}|[0-9a-f]{8}-[0-9a-f-]{27,36}', value, re.I):
+            object_parameters.append(name.strip())
+            object_references.append(classify_object_reference(value))
+    try:
+        path = urlsplit(str(response.url)).path
+        object_references.extend(classify_object_reference(match.group('value'))
+                                 for match in OBJECT_PATH.finditer(path))
+    except ValueError:
+        pass
+    if response.status_code == 200 and object_references:
+        record('Object Reference Observed — Authorization Review', {
+            'Endpoint': str(response.url.copy_with(query=None, fragment=None)),
+            'Object references': sorted(set(object_references)),
+            'Parameters': sorted(set(object_parameters)),
+            'Request context': 'anonymous GET' if anonymous else 'GET with supplied request headers',
+        }, 'An object reference was observed in a successful response. Compare authorized and unauthorized sessions before treating this as an access-control flaw; no replay or authorization bypass was attempted.')
+
+    business_parameters = sorted({name.strip() for name, _ in query_parameters
+                                  if BUSINESS_FIELD.fullmatch(name.strip())})
+    form_reviews = []
+    if page is not None and media_type == 'text/html' and response.status_code == 200:
+        for form in page.form_descriptions(response.url):
+            fields = [name for name in form['Field names'] if BUSINESS_FIELD.fullmatch(name)]
+            if fields:
+                form_reviews.append(dict(form, **{'Review fields': fields}))
+    workflow_markers = sorted(set(match.group(0).lower() for match in BUSINESS_MARKER.finditer(text)))
+    if response.status_code == 200 and (business_parameters or form_reviews):
+        record('Workflow Controls Observed — Business Logic Review', {
+            'Endpoint': str(response.url.copy_with(query=None, fragment=None)),
+            'Parameters': business_parameters,
+            'Forms': form_reviews,
+            'Workflow markers': workflow_markers,
+        }, 'Review server-side authorization, recalculation, state transitions, replay protection, and ordering. This passive signal does not demonstrate a business-logic bypass.')
+
     contexts = ReflectionContexts(parameters)
     if response.status_code == 200 and media_type == 'text/html' and parameters:
         contexts.feed(text)
@@ -1334,6 +1518,13 @@ OWASP_OBSERVATIONS = {
     'Query input reflected in response': 'A05',
     'Possible SQL Injection': 'A05',
     'Database error exposed': 'A10',
+    'Object Reference Observed — Authorization Review': 'A01',
+    'Workflow Controls Observed — Business Logic Review': 'A06',
+    'GraphQL Endpoint Observed — Schema Exposure Review': 'A02',
+    'GraphQL Schema Exposure Observed': 'A02',
+    'GraphQL Error Details Exposed': 'A10',
+    'API Documentation Observed — Authorization Review': 'A02',
+    'API Endpoint Observed — Authorization Review': 'A01',
     'SQL Injection': 'A05',
     'Stored Cross-Site Scripting (XSS)': 'A05',
     'Filesystem error exposed': 'A10',
@@ -1559,6 +1750,52 @@ def render_report(report):
                         ('Declared File Types', ', '.join(field['Declared file types']) or 'Not declared'),
                     )
                 ) + '</ul>'
+        elif item['title'] == 'Object Reference Observed — Authorization Review':
+            evidence = item['evidence']
+            evidence_html = '<p><strong>Endpoint</strong> <code>' + esc(evidence.get('Endpoint', observed_url)) + '</code></p>'
+            evidence_html += '<p><strong>Object references</strong></p><ul>' + ''.join(
+                '<li><code>' + esc(reference) + '</code></li>'
+                for reference in evidence.get('Object references', [])
+            ) + '</ul>'
+            if evidence.get('Parameters'):
+                evidence_html += '<p><strong>Parameters</strong></p><ul>' + ''.join(
+                    '<li><code>' + esc(parameter) + '</code></li>'
+                    for parameter in evidence['Parameters']
+                ) + '</ul>'
+            evidence_html += '<p><strong>Request context</strong> ' + esc(evidence.get('Request context', 'Unavailable')) + '</p>'
+        elif item['title'] == 'Workflow Controls Observed — Business Logic Review':
+            evidence = item['evidence']
+            evidence_html = '<p><strong>Endpoint</strong> <code>' + esc(evidence.get('Endpoint', observed_url)) + '</code></p>'
+            if evidence.get('Parameters'):
+                evidence_html += '<p><strong>Review parameters</strong></p><ul>' + ''.join(
+                    '<li><code>' + esc(parameter) + '</code></li>'
+                    for parameter in evidence['Parameters']
+                ) + '</ul>'
+            for form in evidence.get('Forms', []):
+                evidence_html += '<p><strong>Form</strong> <code>' + esc(form.get('Form endpoint', 'Unavailable')) + '</code> · ' + esc(form.get('Method', 'GET')) + '</p><ul>'
+                evidence_html += ''.join('<li><code>' + esc(field) + '</code></li>' for field in form.get('Review fields', [])) + '</ul>'
+            if evidence.get('Workflow markers'):
+                evidence_html += '<p><strong>Workflow markers</strong> ' + esc(', '.join(evidence['Workflow markers'])) + '</p>'
+        elif item['title'] in {
+            'GraphQL Endpoint Observed — Schema Exposure Review',
+            'GraphQL Schema Exposure Observed',
+            'GraphQL Error Details Exposed',
+            'API Documentation Observed — Authorization Review',
+            'API Endpoint Observed — Authorization Review',
+        }:
+            evidence = item['evidence']
+            evidence_html = '<p><strong>Endpoint</strong> <code>' + esc(evidence.get('Endpoint', observed_url)) + '</code></p>'
+            if evidence.get('Format'):
+                evidence_html += '<p><strong>Format</strong> ' + esc(', '.join(evidence['Format'])) + '</p>'
+            if evidence.get('Content type'):
+                evidence_html += '<p><strong>Content type</strong> <code>' + esc(evidence['Content type']) + '</code></p>'
+            markers = evidence.get('Matched markers') or evidence.get('Schema markers') or evidence.get('Error markers')
+            if markers:
+                evidence_html += '<p><strong>Observed markers</strong></p><ul>' + ''.join(
+                    '<li><code>' + esc(marker) + '</code></li>' for marker in markers
+                ) + '</ul>'
+            if evidence.get('Request context'):
+                evidence_html += '<p><strong>Request context</strong> ' + esc(evidence['Request context']) + '</p>'
         elif item['title'] in {'Database error exposed', 'Possible SQL Injection'}:
             evidence = item['evidence']
             evidence_html = ('<p><strong>Endpoint</strong> <code>' + esc(evidence.get('Endpoint', observed_url)) + '</code></p>'

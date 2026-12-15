@@ -46,6 +46,10 @@ Katana crawls only the target’s exact origin (scheme, hostname, and port), wit
 
 The HTTP verification pass also performs passive injection checks on the final HTTP 200 response: reflected query input is reviewed for XSS-relevant HTML contexts, and recognizable database error markers are reported as SQL-injection indicators when query parameters are present. These checks do not send exploit payloads or execute JavaScript; every result is a review lead and can be a false positive.
 
+It also flags object references that merit an authorized access-control comparison and business-logic review signals such as price, quantity, coupon, role, status, and multi-step checkout fields. These are passive indicators only: wRaptor does not replay another user’s request, change account data, or submit transactions.
+
+GraphQL/API checks passively identify observed GraphQL routes or responses, schema/introspection markers, API documentation, and JSON API endpoints. They do not issue introspection queries, enumerate routes, mutate data, or test authorization; each result is a Needs Review lead.
+
 If your Katana package lacks required options such as `-mdp`, rerun `./install.sh`. The installer installs a compatible managed build when needed; wRaptor prefers that build even without activating the virtual environment.
 
 ## Flags
