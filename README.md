@@ -52,6 +52,13 @@ GraphQL/API checks passively identify observed GraphQL routes or responses, sche
 
 If your Katana package lacks required options such as `-mdp`, rerun `./install.sh`. The installer installs a compatible managed build when needed; wRaptor prefers that build even without activating the virtual environment.
 
+## Layout
+
+- `wRaptor.py` — command-line entry point
+- `lib/` — scanner, verification, reporting, and output modules
+- `install.sh` and `requirements.txt` — setup files
+- `README.md`, `LICENSE`, and `.gitignore` — project documentation and metadata
+
 ## Flags
 
 | Flag | Description |

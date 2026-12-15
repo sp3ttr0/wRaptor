@@ -15,7 +15,7 @@ import ssl
 import time
 from urllib.parse import parse_qsl, quote, urlsplit, urljoin, urldefrag
 
-from report_ui import page
+from lib.report_ui import page
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -791,7 +791,7 @@ SOFTWARE_PRODUCTS = {'php': 'PHP', 'apache': 'Apache httpd'}
 
 def software_review(snapshot, scanner_results):
     """Match only version evidence already collected for the successful HTTP endpoint."""
-    from scanner_report import whatweb_http_200
+    from lib.scanner_report import whatweb_http_200
 
     if snapshot.get('http_status') != 200 or snapshot.get('cross_origin_redirect') or snapshot.get('error'):
         return {}
@@ -931,7 +931,7 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
         except (TypeError, ValueError, RecursionError):
             json_document = None
     if not truncated and (media_type == 'application/json' or media_type.endswith('+json')):
-        from discovery import sensitive_json_paths
+        from lib.discovery import sensitive_json_paths
         if fields := sensitive_json_paths(text):
             record('Sensitive Data in API Responses',
                    {'Endpoint': str(response.url.copy_with(query=None, fragment=None)), 'Field paths': fields},
@@ -1845,7 +1845,7 @@ def render_report(report):
     if not rows:
         body += '<p class="muted">No findings or observations were recorded. Review the complete check record for coverage and incomplete checks.</p>'
     body += '</section>'
-    from scanner_report import detected_platforms, render_scanner_results, render_secret_exposures, robots_txt_url
+    from lib.scanner_report import detected_platforms, render_scanner_results, render_secret_exposures, robots_txt_url
     scanner_results = report.get('scanner_results', [])
     body = render_scanner_results(scanner_results) + body + render_owasp_coverage(report) + render_secret_exposures(scanner_results)
     if coverage := report.get('dom_js_coverage'):
@@ -2017,7 +2017,7 @@ def assess_target(target, args, folder, stop, run_command, redact, modules=()):
                   http_status=snapshot.get('http_status'),
                   server=snapshot.get('server', 'Unavailable' if snapshot.get('error') else 'Not recorded'),
                   http_certificate_validation=snapshot.get('certificate_validation'))
-    from scanner_report import collect_scanner_results
+    from lib.scanner_report import collect_scanner_results
     if 'passive_observations' in snapshot:
         report['passive_observations'] = [
             dict(item, artifact='verification_http.json') for item in snapshot['passive_observations']

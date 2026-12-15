@@ -5,7 +5,7 @@ import shutil
 
 
 def organize_output(folder, summary):
-    from verification import render_report
+    from lib.verification import render_report
     folder = Path(folder)
     mapping = {}
     for path in list(folder.iterdir()):
@@ -47,7 +47,7 @@ def organize_output(folder, summary):
     verification.setdefault('target', summary['target'])
     verification.setdefault('checks', [])
     if 'scanner_results' not in verification:
-        from scanner_report import collect_scanner_results
+        from lib.scanner_report import collect_scanner_results
         verification['scanner_results'] = collect_scanner_results(summary.get('modules', []), folder)
     if 'verification' in summary:
         summary['verification'] = verification

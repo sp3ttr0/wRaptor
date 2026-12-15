@@ -122,7 +122,7 @@ def target_key(url):
 
 class Redactor:
     def __init__(self, headers=()):
-        from discovery import SecretMask
+        from lib.discovery import SecretMask
         self.masker = SecretMask()
         secrets = set()
         for name, value in headers:
@@ -1099,7 +1099,7 @@ def run_command(cmd, stdout_path, stderr_path, timeout, stop, redact, on_output=
 
 def tool_executable(module):
     if module == 'testssl':
-        from verification import testssl_executable
+        from lib.verification import testssl_executable
         return testssl_executable()
     if module == 'katana':
         managed = Path(__file__).resolve().parent/'.tools/katana/bin/katana'
@@ -1237,7 +1237,7 @@ def build_command(module, target, folder, args):
         artifact = folder / 'wayback_results' / 'urls.txt'
         cmd = ['waybackurls', urlsplit(target).hostname]
     elif module == 'katana':
-        from discovery import scope_regex
+        from lib.discovery import scope_regex
         artifact = folder / 'katana_results.jsonl'
         cmd = [tool_executable('katana') or 'katana', '-u', target, '-jc', '-j', '-cs', scope_regex(target), '-dr',
                '-d', str(args.katana_depth), '-rl', str(args.katana_rate), '-c', '2', '-p', '1',
@@ -1281,7 +1281,7 @@ def redact_artifact(path, redact):
         except UnicodeError:
             continue  # Screenshots/databases are raw evidence, not console logs.
         if item.suffix == '.jsonl':
-            from verification import redact_tree
+            from lib.verification import redact_tree
             lines = []
             for line in text.splitlines():
                 try:
@@ -1297,7 +1297,7 @@ def redact_artifact(path, redact):
 
 def refresh_masked_evidence(folder, summary, redact):
     """Re-mask after workers/verification discover values; refresh cited hashes."""
-    from verification import redact_tree, render_report
+    from lib.verification import redact_tree, render_report
     for path in folder.rglob('*'):
         if path.is_file() and not path.is_symlink() and path.suffix != '.html':
             redact_artifact(path, redact)
@@ -1307,7 +1307,7 @@ def refresh_masked_evidence(folder, summary, redact):
     summary = redact_tree(summary, redact)
     report = summary.get('verification')
     if report is not None:
-        from scanner_report import collect_scanner_results
+        from lib.scanner_report import collect_scanner_results
         report['scanner_results'] = collect_scanner_results(summary['modules'], folder)
         for check in report.get('checks', []):
             for source in check.get('evidence_sources', []):
@@ -1341,7 +1341,7 @@ def nuclei_findings(path, status, redact):
                     'template_id': item['template-id'], 'name': info.get('name', ''),
                     'severity': info.get('severity', 'unknown'),
                     'matched_at': item.get('matched-at', item.get('host', ''))}.items()})
-                from verification import redact_tree
+                from lib.verification import redact_tree
                 findings[-1]['evidence'] = redact_tree({key:item[key] for key in ('request','response','extracted-results','matched-line','matcher-name','matcher-status','curl-command','timestamp','ip','type') if key in item}, redact)
             except (ValueError, AttributeError, TypeError):
                 bad_lines += 1
@@ -1371,7 +1371,7 @@ def execute_module(module, target, folder, args, slots, stop, redact, progress_t
             announced = True
         command_target, command_args = target, args
         if module == 'whatweb':
-            from verification import collect_http
+            from lib.verification import collect_http
             resolved = collect_http(target, args, stop)
             redirect_path = folder/'whatweb_redirects.json'
             write_json(redirect_path, json.loads(redact(json.dumps(resolved))))
@@ -1407,7 +1407,7 @@ def execute_module(module, target, folder, args, slots, stop, redact, progress_t
         callback = (lambda text: progress.output(progress_target or target, module, text)) if progress and progress.enabled else None
         sidecars = []
         if module == 'katana':
-            from discovery import DiscoveryCapture, guarded_proxy
+            from lib.discovery import DiscoveryCapture, guarded_proxy
             capture = DiscoveryCapture(command_target, redact)
             with guarded_proxy(command_target, stop, args.probe_timeout, args.insecure) as proxy:
                 result.update(run_command(cmd + ['-proxy', proxy], stdout, stderr,
@@ -1427,7 +1427,7 @@ def execute_module(module, target, folder, args, slots, stop, redact, progress_t
         if failure and (result['status'] == 'completed' or module == 'nikto' and result['status'] == 'failed'):
             result.update(status='incomplete' if module == 'nikto' else 'failed', error=failure, findings_status='partial')
         if module == 'whatweb' and result['status'] == 'completed':
-            from scanner_report import whatweb_http_200
+            from lib.scanner_report import whatweb_http_200
             if not stdout.is_file() or not whatweb_http_200(stdout.read_text(encoding='utf-8', errors='replace')):
                 result.update(status='incomplete', findings_status='partial',
                               error='WhatWeb requires HTTP 200; technology observations are inconclusive. Raw evidence retained.')
@@ -1470,7 +1470,7 @@ def write_json(path, value):
 
 
 def report_html(summary):
-    from report_ui import page
+    from lib.report_ui import page
     esc = lambda value: html.escape(str(value), quote=True)
     rows, findings = [], []
     for module in summary['modules']:
@@ -1497,7 +1497,7 @@ def report_html(summary):
 
 
 def verify_target(target, args, folder, slots, stop, redact, modules=()):
-    from verification import assess_target
+    from lib.verification import assess_target
     # Verification's scanner shares the same global process budget.
     while not stop.is_set():
         if slots.acquire(timeout=0.1):
@@ -1577,7 +1577,7 @@ def scan_target(target, explicit, args, batch_id, slots, stop, redact, run_manif
             try:
                 summary['verification'] = verify_target(target, args, folder, slots, stop, redact, summary['modules'])
             except Exception as exc:
-                from verification import CHECKS, render_report, enrich_finding
+                from lib.verification import CHECKS, render_report, enrich_finding
                 verification = {'target': redact(target), 'status': 'failed',
                                 'checks': [enrich_finding(check({'target': target, 'headers': [], 'error': type(exc).__name__})) for check in CHECKS]}
                 write_json(folder / 'verification.json', verification)
@@ -1597,7 +1597,7 @@ def scan_target(target, explicit, args, batch_id, slots, stop, redact, run_manif
         summary['finished_at'] = timestamp()
         record('Workflow ' + summary['status'])
     write_json(folder / 'summary.json', summary)
-    from output_layout import organize_output
+    from lib.output_layout import organize_output
     summary = organize_output(folder, summary)
     return summary
 
@@ -1631,7 +1631,7 @@ def write_batch(folder, batch_id, results):
             ('' if rows else '<p class="scanner-empty">No target reports are available.</p>') +
             '<div class="toc-footer"><span>Each entry links to its saved report.</span>'
             '<a href="summary.json">Download JSON summary</a></div></section>')
-    from report_ui import page
+    from lib.report_ui import page
     (folder / 'report.html').write_text(page('wRaptor Web Application Security Assessment Report', body, batch_id), encoding='utf-8')
 
 
