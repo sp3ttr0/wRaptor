@@ -20,8 +20,8 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
-SCREENSHOT_FINDINGS = {'Lack of CAPTCHA', 'Publicly Exposed Administrative Interface'}
 MAX_BODY = 2 * 1024 * 1024
+SCREENSHOT_FINDINGS = {'Lack of CAPTCHA', 'Publicly Exposed Administrative Interface'}
 
 
 def testssl_executable():
@@ -449,13 +449,14 @@ class Page(HTMLParser):
     def __init__(self):
         super().__init__()
         self.meta_csp = []
+        self.canonical_urls = []
+        self.in_form = False
+        self.has_password_form = False
         self.forms = {}
         self.file_inputs = []
         self.form_attributes = None
         self.base_href = None
         self.in_head = False
-        self.in_form = False
-        self.has_password_form = False
 
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
@@ -474,13 +475,16 @@ class Page(HTMLParser):
             self.has_password_form = True
         if tag == 'meta' and self.in_head and attrs.get('http-equiv', '').lower() == 'content-security-policy' and attrs.get('content'):
             self.meta_csp.append(attrs['content'])
+        if tag == 'link' and self.in_head and 'canonical' in (attrs.get('rel') or '').lower().split():
+            if attrs.get('href'):
+                self.canonical_urls.append(attrs['href'])
+
 
     def handle_endtag(self, tag):
         if tag == 'head':
             self.in_head = False
         if tag == 'form':
             self.in_form = False
-
             self.form_attributes = None
 
 
@@ -506,6 +510,7 @@ class Page(HTMLParser):
                            'Declared file types': list(dict.fromkeys(types))})
         return fields
 
+
 class ReflectionContexts(HTMLParser):
     """Locate existing query values in HTML without retaining response snippets."""
 
@@ -515,16 +520,78 @@ class ReflectionContexts(HTMLParser):
         self.locations = []
         self.in_script = False
         self.in_pre = False
+        self.pre_text = []
+        self.pre_position = None
+        self.text_segments = []
+        self._seen = set()
 
-    def record(self, context, content):
+    @staticmethod
+    def representations(value):
+        """Return safe representations that indicate how a value was rendered."""
+        representations = [(value, 'raw')]
+        escaped = html.escape(value, quote=True)
+        if escaped != value:
+            representations.append((escaped, 'HTML escaped'))
+        encoded = quote(value, safe='')
+        if encoded != value:
+            representations.append((encoded, 'URL encoded'))
+        return representations
+
+    def record(self, context, content, position=None):
         if len(self.locations) >= 20 or not content:
             return
-        names = sorted({name for name, value in self.parameters if value in content})
+        matches = []
+        for name, value in self.parameters:
+            for representation, encoding in self.representations(value):
+                if representation and representation in content:
+                    matches.append((name, encoding))
+                    break
+        names = sorted({name for name, _ in matches})
         if names:
-            line, column = self.getpos()
-            self.locations.append({'Context': context, 'Parameters': names, 'Line': line, 'Column': column + 1})
+            line, column = position or self.getpos()
+            encoding = tuple(sorted({encoding for _, encoding in matches}))
+            identity = (context, tuple(names), line, column + 1)
+            if identity in self._seen:
+                return
+            self._seen.add(identity)
+            self.locations.append({'Context': context, 'Parameters': names, 'Line': line,
+                                   'Column': column + 1, 'Encoding': list(encoding)})
+
+    def flush_pre_text(self):
+        if self.pre_text:
+            self.record('Text inside <pre>', ''.join(self.pre_text), self.pre_position)
+            self.pre_text.clear()
+            self.pre_position = None
+
+    def close(self):
+        super().close()
+        self.flush_pre_text()
+        # A value can be split by harmless markup (for example, text nodes
+        # separated by an inline element). Joining only parser data nodes lets
+        # us report that reflection without treating tags or attributes as code.
+        if self.text_segments and len(self.locations) < 20:
+            joined = ''.join(segment[0] for segment in self.text_segments)
+            covered = {name for location in self.locations for name in location.get('Parameters', [])}
+            remaining = [(name, value) for name, value in self.parameters if name not in covered]
+            if remaining:
+                original = self.parameters
+                self.parameters = remaining
+                self.record('Text across HTML nodes', joined, self.text_segments[0][1])
+                self.parameters = original
+
+    def annotate_source(self, document):
+        """Annotate parser locations with the representation present in raw HTML."""
+        for name, value in self.parameters:
+            encodings = {encoding for representation, encoding in self.representations(value)
+                         if encoding != 'raw' and representation in document}
+            if not encodings:
+                continue
+            for location in self.locations:
+                if name in location.get('Parameters', []):
+                    location['Encoding'] = sorted(set(location.get('Encoding', [])) | encodings)
 
     def handle_starttag(self, tag, attrs):
+        self.flush_pre_text()
         if tag == 'script':
             self.in_script = True
         if tag == 'pre':
@@ -534,16 +601,33 @@ class ReflectionContexts(HTMLParser):
                 self.record(f'{name} attribute on <{tag}>', value)
 
     def handle_endtag(self, tag):
+        self.flush_pre_text()
         if tag == 'script':
             self.in_script = False
         if tag == 'pre':
             self.in_pre = False
 
+    def handle_comment(self, data):
+        self.flush_pre_text()
+
+    def handle_decl(self, decl):
+        self.flush_pre_text()
+
+    def handle_pi(self, data):
+        self.flush_pre_text()
+
     def handle_data(self, data):
+        if data:
+            context = 'Inline script block' if self.in_script else 'Text inside <pre>' if self.in_pre else 'Text node'
+            self.text_segments.append((data, self.getpos(), context))
         if self.in_script:
             self.record('Inline script block', data)
         elif self.in_pre:
-            self.record('Text inside <pre>', data)
+            if self.pre_position is None:
+                self.pre_position = self.getpos()
+            self.pre_text.append(data)
+        else:
+            self.record('Text node', data)
 
 
 def fetch(client, url, stop, timeout, headers=None):
@@ -783,7 +867,29 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
                    {'Endpoint': str(response.url.copy_with(query=None, fragment=None)), 'Field paths': fields},
                    'Review whether the caller needs these fields. The evidence records field paths only.')
     normalized_text = text.lower()
+    if response.status_code == 200:
+        status_html = media_type == 'text/html' and re.search(
+            r'<(?:title|h1)\b[^>]*>\s*Apache Server Status\b', text, re.I
+        ) and ('server uptime:' in normalized_text or 'scoreboard key:' in normalized_text)
+        status_text = media_type == 'text/plain' and re.search(
+            r'^Total Accesses:\s*\d+\s*$', text, re.M
+        ) and re.search(r'^Scoreboard:\s*\S+\s*$', text, re.M)
+        if status_html or status_text:
+            record('Apache Server-Status Available',
+                   {'Matched markers': 'Apache status page' if status_html else 'Apache status counters and scoreboard'},
+                   'Review whether the Apache status handler requires authorization. Operational details were omitted.')
     if media_type == 'text/html' and response.status_code == 200:
+        if re.search(r'<(?:title|h1)\b[^>]*>\s*(?:index of|directory listing for)\s', text, re.I) and (
+                'parent directory' in normalized_text or 'last modified' in normalized_text):
+            record('Directory Listing', {'Matched markers': ['Directory index heading', 'Directory index navigation or columns']},
+                   'Review whether directory browsing is intended and which files are exposed.')
+        if re.search(r'<title\b[^>]*>\s*iis(?: windows server)?\s*</title>', text, re.I) and 'iisstart.png' in normalized_text:
+            record('Default IIS Page', {'Matched markers': ['IIS welcome title', 'IIS welcome image']},
+                   'Review whether the default IIS site or welcome page should be exposed.')
+        if re.search(r'<title\b[^>]*>\s*(?:phpinfo\(\)|php version\b[^<]*)\s*</title>', text, re.I) and (
+                'configuration file (php.ini) path' in normalized_text or 'php credits' in normalized_text):
+            record('phpinfo() Page Found', {'Matched markers': ['PHP information title', 'PHP configuration or credits marker']},
+                   'Restrict diagnostic pages to authorized users. Configuration values were omitted from this evidence.')
         if anonymous and re.search(
                 r'<h1\b[^>]*>\s*(?:admin(?:istration)? dashboard|administration panel)\s*</h1>', text, re.I
         ) and re.search(
@@ -799,43 +905,80 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
             record('Lack of CAPTCHA',
                    {'Observed': 'Login form with a password input and no recognizable CAPTCHA markers'},
                    'Review whether this login needs additional abuse protection. A CAPTCHA can appear after failed attempts, and other controls may apply.')
-    if media_type == 'text/html' and response.status_code == 200:
         if page is not None and (uploads := page.upload_fields(response.url)):
             record('File Upload Functionality Detected',
                    {'Page URL': str(response.url.copy_with(query=None, fragment=None)), 'File fields': uploads},
                    'Review server-side file validation, storage, and access controls. Declared types are browser hints.')
+        if page is not None and len(page.canonical_urls) == 1:
+            try:
+                canonical = urlsplit(page.canonical_urls[0])
+                mismatched_host = (canonical.scheme in ('http', 'https') and canonical.hostname
+                                   and canonical.hostname.rstrip('.').lower()
+                                   != (response.url.host or '').rstrip('.').lower())
+            except ValueError:
+                mismatched_host = False
+            if mismatched_host:
+                record('Possible Host Header Poisoning',
+                       {'Matched marker': 'Absolute canonical URL uses a different hostname from the request'},
+                       'Check whether the alternate hostname is intentional. This observation does not establish that the Host header controls the URL.')
     try:
-        parameters = parse_qsl(urlsplit(str(response.url)).query, max_num_fields=128)
+        query_parameters = parse_qsl(urlsplit(str(response.url)).query,
+                                     keep_blank_values=True, max_num_fields=128)
     except ValueError:
-        parameters = []
-    parameters = [(name, value) for name, value in parameters if len(value.strip()) >= 8]
+        query_parameters = []
+    # Keep names for SQL error attribution, while requiring a non-trivial
+    # value for reflection checks to avoid matching common one-character IDs.
+    parameter_names = sorted({name for name, _ in query_parameters if name.strip()})[:32]
+    parameters = [(name, value) for name, value in query_parameters if len(value.strip()) >= 4]
     contexts = ReflectionContexts(parameters)
-    if media_type == 'text/html' and parameters:
+    if response.status_code == 200 and media_type == 'text/html' and parameters:
         contexts.feed(text)
         contexts.close()
-    reflected = sum(value in text for _, value in parameters)
-    if contexts.locations:
+        contexts.annotate_source(text)
+    reflected = sum(any(representation in text
+                        for representation, _ in ReflectionContexts.representations(value))
+                    for _, value in parameters)
+    if response.status_code == 200 and contexts.locations:
         record('Possible Cross-Site Scripting (XSS)', {'HTML locations': contexts.locations, 'Content type': media_type},
-               'Review context-specific escaping. Locations point to the start of the HTML tag or script text. Reflection alone does not establish script execution.')
+               'Review context-specific output encoding. The check only found an existing query value in the response; it did not send a script or execute JavaScript.')
         observations[-1]['endpoint'] = str(response.url.copy_with(query=None, fragment=None))
-    elif reflected:
+    elif response.status_code == 200 and reflected:
         record('Query input reflected in response', {'Exact value matches': reflected, 'Content type': media_type},
                'Review the rendering context and escaping. The evidence records exact matches without retaining parameter values.')
 
-    for title, signatures in (
-        ('Database error exposed', (
-            'SQLSTATE[', 'Unclosed quotation mark after the character string',
-            'You have an error in your SQL syntax', 'sqlite3.OperationalError:',
-            'unterminated quoted string at or near', 'org.postgresql.util.PSQLException:',
-            'ORA-00933: SQL command not properly ended', 'ORA-01756: quoted string not properly terminated',
-        )),
-        ('Filesystem error exposed', ('FileNotFoundError: [Errno 2]', 'PermissionError: [Errno 13]',
-                                      'failed to open stream:', 'java.io.FileNotFoundException:')),
-    ):
-        matches = [signature for signature in signatures if signature.lower() in normalized_text]
-        if matches:
-            record(title, {'Matched response markers': matches},
-                   'Review application error handling. Diagnostic text can also appear in ordinary page content.')
+    database_signatures = (
+        ('SQLSTATE[', 'SQLSTATE database error'),
+        ('Unclosed quotation mark after the character string', 'Microsoft SQL Server quoted-string error'),
+        ('You have an error in your SQL syntax', 'MySQL syntax error'),
+        ('mysql_fetch', 'MySQL driver error'),
+        ('PDOException', 'PHP PDO database exception'),
+        ('sqlite3.OperationalError:', 'SQLite operational error'),
+        ('unterminated quoted string at or near', 'PostgreSQL unterminated quoted string'),
+        ('org.postgresql.util.PSQLException:', 'PostgreSQL JDBC exception'),
+        ('ORA-00933: SQL command not properly ended', 'Oracle ORA-00933'),
+        ('ORA-01756: quoted string not properly terminated', 'Oracle ORA-01756'),
+        ('Microsoft OLE DB Provider for SQL Server', 'Microsoft SQL Server provider error'),
+    )
+    database_matches = [label for signature, label in database_signatures
+                        if signature.lower() in normalized_text]
+    if response.status_code == 200 and database_matches:
+        endpoint = str(response.url.copy_with(query=None, fragment=None))
+        evidence = {'Endpoint': endpoint, 'Matched response markers': database_matches}
+        if parameter_names:
+            evidence['Parameters'] = parameter_names
+        title = 'Possible SQL Injection' if parameter_names else 'Database error exposed'
+        note = ('A database error marker appeared in a successful response after a request with query parameters. '
+                'This is a passive indicator only; no injection payload was sent and exploitability was not tested.') if parameter_names else (
+                'Review application error handling. Diagnostic database text can also appear in ordinary page content; '
+                'this response alone does not establish SQL injection.')
+        record(title, evidence, note)
+
+    filesystem_signatures = ('FileNotFoundError: [Errno 2]', 'PermissionError: [Errno 13]',
+                              'failed to open stream:', 'java.io.FileNotFoundException:')
+    filesystem_matches = [signature for signature in filesystem_signatures if signature.lower() in normalized_text]
+    if response.status_code == 200 and filesystem_matches:
+        record('Filesystem error exposed', {'Matched response markers': filesystem_matches},
+               'Review application error handling. Diagnostic text can also appear in ordinary page content.')
     traces = [name for name, pattern in STACK_TRACE_MARKERS.items() if pattern.search(text)]
     if traces:
         record('Stack Trace Error Information Disclosure', {'Matched stack trace types': traces},
@@ -1025,6 +1168,34 @@ def render_sources(sources, compact=False):
     return ''.join(blocks) or '<span class="muted">No source recorded; evidence provenance is unavailable.</span>'
 
 
+def review_reflection(item, model):
+    locations = item['evidence']['HTML locations']
+    contexts = sorted({
+        {'Inline script block': 'inline script text', 'Text inside <pre>': 'preformatted HTML text'}
+        .get(location['Context'], 'HTML attribute')
+        for location in locations
+    })
+    prompt = (
+        'Write a short defensive review note for an unconfirmed reflected XSS observation. '
+        f'An existing query value appeared at {len(locations)} HTML locations. '
+        f'Contexts: {", ".join(contexts)}. '
+        'Explain what this evidence supports, its limits, and what output encoding to review. '
+        'Do not propose payloads or test instructions. Return plain text in at most three sentences.'
+    )
+    try:
+        with httpx.Client(trust_env=False, timeout=15) as client:
+            response = client.post('http://127.0.0.1:11434/api/generate',
+                                   json={'model': model, 'prompt': prompt, 'stream': False,
+                                         'options': {'num_predict': 180}})
+            response.raise_for_status()
+            note = response.json()['response'].strip()
+        if note:
+            return note[:2000]
+    except (httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError):
+        pass
+    return 'Local model review unavailable. The recorded evidence is still available for review.'
+
+
 DOM_SOURCE = r'(?:(?:window|document)\.)?location\.(?:hash|search|href)|document\.referrer'
 JS_IDENTIFIER = r'[A-Za-z_$][\w$]*'
 DOM_VALUE = rf'(?:{DOM_SOURCE}|{JS_IDENTIFIER})'
@@ -1129,9 +1300,11 @@ def render_reflection_locations(locations, response_url):
             shown = html.escape(value[:120] + ('…' if len(value) > 120 else ''))
             reflected = f'<br><strong>Reflected input</strong> <code>{shown}</code>' if shown else ''
             parameter = f'<code>{html.escape(name)}</code>' if name is not None else 'Unavailable'
+            encoding = ', '.join(location.get('Encoding') or [])
+            encoding_html = f'<br><strong>Encoding observed</strong> {html.escape(encoding)}' if encoding else ''
             entries.append(
                 f'<li><strong>Location</strong> {where} · line {line}, column {column}'
-                f'<br><strong>Parameter</strong> {parameter}{reflected}</li>'
+                f'<br><strong>Parameter</strong> {parameter}{reflected}{encoding_html}</li>'
             )
     return '<ul>' + ''.join(entries) + '</ul>'
 
@@ -1159,17 +1332,23 @@ OWASP_OBSERVATIONS = {
     'Possible Cross-Site Scripting (XSS)': 'A05',
     'Possible DOM-Based Cross-Site Scripting (XSS)': 'A05',
     'Query input reflected in response': 'A05',
+    'Possible SQL Injection': 'A05',
     'Database error exposed': 'A10',
     'SQL Injection': 'A05',
     'Stored Cross-Site Scripting (XSS)': 'A05',
     'Filesystem error exposed': 'A10',
     'Application diagnostics exposed': 'A10',
     'Stack Trace Error Information Disclosure': 'A10',
-    'Publicly Exposed Administrative Interface': 'A01',
     'Lack of CAPTCHA': 'A07',
     'Session cookie flags need review': 'A07',
+    'Directory Listing': 'A02',
+    'Default IIS Page': 'A02',
+    'phpinfo() Page Found': 'A02',
     'Version Disclosure': 'A02',
     'Outdated and Vulnerable Software': 'A03',
+    'Apache Server-Status Available': 'A02',
+    'Publicly Exposed Administrative Interface': 'A01',
+    'Possible Host Header Poisoning': 'A05',
 }
 
 
@@ -1226,10 +1405,8 @@ FINDING_DISPLAY_TITLES = {
     'Cross-Origin-Embedder-Policy (COEP) Not Implemented': 'Cross-Origin-Embedder-Policy (COEP) Header Not Implemented',
     'X-Frame-Options Found (Deprecated)': 'X-Frame-Options Header Found (Deprecated)',
     'X-XSS-Protection Found (Deprecated)': 'X-XSS-Protection Header Found (Deprecated)',
-    'Database error exposed': 'Database Error Exposed',
     'Session cookie flags need review': 'Cookie Missing Security Flags (Secure, HttpOnly, SameSite)',
     'Broad CORS origin policy': 'Cross-Origin Resource Sharing (CORS) Misconfiguration',
-    'Lack of CAPTCHA': 'Lack Of CAPTCHA',
 }
 
 
@@ -1264,7 +1441,7 @@ def render_report(report):
         if not observed_url and any(source.get('tool') == 'WebRaptor HTTP collector (httpx)'
                                     for source in f.get('evidence_sources', [])):
             observed_url = http_page
-        rows.append((f['check'], observed_url, '<details class="finding" data-group="' + esc(f['group']) + '"><summary><span>' + esc(FINDING_DISPLAY_TITLES.get(f['check'], f['check'])) +
+        rows.append((f['check'], observed_url, '<details class="finding" data-group="' + esc(f['group']) + '"><summary><span>' + esc(capitalize_finding_title(f['check'])) +
             '</span>' +
             '</summary><div class="finding-content"><div data-field="sources"><h3>Tool / probe evidence</h3>' +
             render_sources(f.get('evidence_sources', []), compact=True) + '</div><div data-field="evidence"><h3>Evidence / limits</h3>' +
@@ -1272,7 +1449,8 @@ def render_report(report):
              '<pre>' + esc(json.dumps(f['evidence'], ensure_ascii=False, indent=2)) + '</pre>') + '<p>' + esc(f['note']) +
             '</p><p class="muted">' + esc(f['context']) + '</p></div></div></details>'))
     observations = [item for item in report.get('passive_observations', [])
-                    if item['title'] != 'Advertised HTTP Methods']
+                    if 'dependency' not in item and not item.get('browser_cookie')
+                    and item['title'] != 'Advertised HTTP Methods']
     count = len(checks) + len(observations)
     observed = sum(item['title'] in DIRECT_HTTP_OBSERVATIONS for item in observations)
     count_label = f'{len(checks)} verified, {observed} observed, {len(observations) - observed} need review'
@@ -1285,6 +1463,8 @@ def render_report(report):
         review_badge = (
             '' if item['title'] in DIRECT_HTTP_OBSERVATIONS else ' <span class="chip">Needs Review</span>'
         )
+        review = item.get('ai_review')
+        review_html = '<h3>AI Review</h3><p>' + esc(review) + '</p>' if review else ''
         if source_review := item.get('source_review'):
             details = ''.join(
                 '<dt>' + label + '</dt><dd><code>' + esc(source_review[key]) + '</code></dd>'
@@ -1337,7 +1517,7 @@ def render_report(report):
             elif screenshot.get('note'):
                 screenshot_html = '<p class="muted">' + esc(screenshot['note']) + '</p>'
         locations = item['evidence'].get('HTML locations')
-        cookies = item['evidence'].get('Cookies') if item['title'] == 'Session cookie flags need review' else None
+        cookies = item['evidence'].get('Cookies')
         if software := item['evidence'].get('Software matches'):
             evidence_html = '<ul>' + ''.join(
                 '<li><strong>' + esc(match['Product']) + ' ' + esc(match['Observed version']) + '</strong> · ' +
@@ -1379,11 +1559,17 @@ def render_report(report):
                         ('Declared File Types', ', '.join(field['Declared file types']) or 'Not declared'),
                     )
                 ) + '</ul>'
-        elif item['title'] == 'Database error exposed':
-            evidence_html = '<p><strong>Matched database error indicators</strong></p><ul>' + ''.join(
+        elif item['title'] in {'Database error exposed', 'Possible SQL Injection'}:
+            evidence = item['evidence']
+            evidence_html = ('<p><strong>Endpoint</strong> <code>' + esc(evidence.get('Endpoint', observed_url)) + '</code></p>'
+                + ('<p><strong>Parameter(s)</strong></p><ul>' + ''.join(
+                    '<li><code>' + esc(parameter) + '</code></li>'
+                    for parameter in evidence.get('Parameters', [])) + '</ul>'
+                   if evidence.get('Parameters') else '')
+                + '<p><strong>Matched database error indicators</strong></p><ul>' + ''.join(
                 '<li><code>' + esc(marker) + '</code></li>'
-                for marker in item['evidence'].get('Matched response markers', [])
-            ) + '</ul><p>Parameter attribution is unavailable from the response alone.</p>'
+                for marker in evidence.get('Matched response markers', [])
+            ) + '</ul>' + ('' if evidence.get('Parameters') else '<p>Parameter attribution is unavailable from the response alone.</p>'))
         elif cookies:
             flag_labels = {
                 'Secure': 'Secure missing',
@@ -1405,7 +1591,7 @@ def render_report(report):
                 '<p>GET response · HTTP ' + esc(item['http_status']) + '</p>' + evidence_html +
                 '<p>' + esc(item['note']) + '</p><a href="' +
                 esc(item['artifact']) + '">' + ('Open redacted software evidence' if software else 'Open HTTP evidence') +
-                '</a>' + screenshot_html + '</div></div></details>'
+                '</a>' + screenshot_html + review_html + '</div></div></details>'
         ))
     anchors = Counter()
     for name, observed_url, markup in sorted(rows, key=lambda row: row[0].casefold()):
@@ -1604,6 +1790,11 @@ def assess_target(target, args, folder, stop, run_command, redact, modules=()):
             for item in report['passive_observations']:
                 if item['title'] in SCREENSHOT_FINDINGS:
                     item['screenshot'] = {'artifact': artifact, 'note': note}
+        model = getattr(args, 'ai_review', None)
+        if model and not stop.is_set():
+            for item in report['passive_observations']:
+                if item['title'] == 'Possible Cross-Site Scripting (XSS)':
+                    item['ai_review'] = review_reflection(item, model)
     if getattr(args, 'dom_js', None) and not stop.is_set():
         dom_observations, report['dom_js_coverage'] = saved_dom_observations(args.dom_js, folder, redact)
         report.setdefault('passive_observations', []).extend(dom_observations)

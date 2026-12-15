@@ -44,6 +44,8 @@ ffuf uses SecLists `directory-list-2.3-medium.txt` when installed, with Dirb or 
 
 Katana crawls only the target’s exact origin (scheme, hostname, and port), with redirects disabled. It inspects fetched HTML/JavaScript and other response bodies for provider-specific credentials and sensitive assignments. Candidate exposures display full values and require review; detected values are never used or validated. Discovery is bounded, so missing results do not prove that no endpoints or secrets exist.
 
+The HTTP verification pass also performs passive injection checks on the final HTTP 200 response: reflected query input is reviewed for XSS-relevant HTML contexts, and recognizable database error markers are reported as SQL-injection indicators when query parameters are present. These checks do not send exploit payloads or execute JavaScript; every result is a review lead and can be a false positive.
+
 If your Katana package lacks required options such as `-mdp`, rerun `./install.sh`. The installer installs a compatible managed build when needed; wRaptor prefers that build even without activating the virtual environment.
 
 ## Flags
