@@ -176,13 +176,13 @@ def parse_args(argv=None):
         allow_abbrev=False, add_help=False,
         formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(prog, width=96, max_help_position=30),
         epilog="""Examples:
-  python webraptor.py https://example.com
-  python webraptor.py -l targets.txt --threads 4
-  python webraptor.py https://example.com --modules curl,whatweb,nikto
-  python webraptor.py https://example.com --exclude nuclei,ffuf
-  python webraptor.py https://example.com --headers-file headers.txt
-  python webraptor.py --resume results/<target>/<run-id>/data/run.json
-  python webraptor.py --check-tools
+  python wRaptor.py https://example.com
+  python wRaptor.py -l targets.txt --threads 4
+  python wRaptor.py https://example.com --modules curl,whatweb,nikto
+  python wRaptor.py https://example.com --exclude nuclei,ffuf
+  python wRaptor.py https://example.com --headers-file headers.txt
+  python wRaptor.py --resume results/<target>/<run-id>/data/run.json
+  python wRaptor.py --check-tools
 """)
     parser.add_argument('-h', '--help', action='help', help='Show this guide and exit without scanning.')
     targets = parser.add_argument_group('Targets and saved scans')

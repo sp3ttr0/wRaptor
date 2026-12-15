@@ -221,7 +221,7 @@ install_go_tool() {
 }
 install_compatible_katana() {
     # Some Kali/Parrot packages lack -mdp (maximum pages). Never drop the limit.
-    if "$PYTHON" "$SCRIPT_DIR/webraptor.py" --check-tools --modules katana; then
+    if "$PYTHON" "$SCRIPT_DIR/wRaptor.py" --check-tools --modules katana; then
         log 'Existing Katana supports all required options'
         return
     fi
@@ -229,17 +229,17 @@ install_compatible_katana() {
     log 'Installing compatible managed Katana v1.8.0 (includes -mdp)'
     mkdir -p "$SCRIPT_DIR/.tools/katana/bin"
     GOBIN="$SCRIPT_DIR/.tools/katana/bin" GOTOOLCHAIN=auto go install github.com/projectdiscovery/katana/cmd/katana@v1.8.0
-    "$PYTHON" "$SCRIPT_DIR/webraptor.py" --check-tools --modules katana || die 'Managed Katana failed its capability check.'
+    "$PYTHON" "$SCRIPT_DIR/wRaptor.py" --check-tools --modules katana || die 'Managed Katana failed its capability check.'
 }
 finish_install() {
 log 'Installing/updating Nuclei templates (no target scan)'
 nuclei -update-templates
 log 'Checking all nine scanner versions and required CLI flags'
-if ! "$PYTHON" "$SCRIPT_DIR/webraptor.py" --check-tools --modules curl,whatweb,nikto,waybackurls,ffuf,katana,nuclei,testssl,sslscan; then
+if ! "$PYTHON" "$SCRIPT_DIR/wRaptor.py" --check-tools --modules curl,whatweb,nikto,waybackurls,ffuf,katana,nuclei,testssl,sslscan; then
     die 'One or more scanner checks failed. Review the version/flag diagnostics above; installation is not verified.'
 fi
 log 'All nine modules passed --check-tools.'
-printf 'Next steps:\n  source %q\n  python %q --help\n' "$SCRIPT_DIR/.venv/bin/activate" "$SCRIPT_DIR/webraptor.py"
+printf 'Next steps:\n  source %q\n  python %q --help\n' "$SCRIPT_DIR/.venv/bin/activate" "$SCRIPT_DIR/wRaptor.py"
 
 }
 
@@ -253,7 +253,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then usage; exit 0; fi
 . /etc/os-release
 case "${ID:-}" in kali|parrot) ;; *) die "Unsupported distribution: ${ID:-unknown}. Use Kali or Parrot." ;; esac
 command -v apt-get >/dev/null || die 'apt-get is required.'
-[[ -f "$SCRIPT_DIR/webraptor.py" && -f "$SCRIPT_DIR/requirements.txt" ]] || die 'Keep install.sh beside webraptor.py and requirements.txt.'
+[[ -f "$SCRIPT_DIR/wRaptor.py" && -f "$SCRIPT_DIR/requirements.txt" ]] || die 'Keep install.sh beside wRaptor.py and requirements.txt.'
 
 # Avoid leaving a normal user's checkout and environment owned by root when
 # they invoke sudo ./install.sh. Only package installation needs elevation.

@@ -21,23 +21,23 @@ Requires Python 3.9+, network access, and sudo. The installer installs dependenc
 
 ```bash
 # Scan a target
-python webraptor.py https://example.com
+python wRaptor.py https://example.com
 
 # Scan targets from a file, one per line
-python webraptor.py -l targets.txt
+python wRaptor.py -l targets.txt
 
 # Use a custom discovery wordlist
-python webraptor.py https://example.com -w wordlist.txt
+python wRaptor.py https://example.com -w wordlist.txt
 
 # Discover JavaScript endpoints and potential exposed secrets
-python webraptor.py https://example.com --modules katana
+python wRaptor.py https://example.com --modules katana
 
 # Resume a previous scan
-python webraptor.py --resume results/<target>/<run-id>/data/run.json
+python wRaptor.py --resume results/<target>/<run-id>/data/run.json
 
 # Check tools and view available options
-python webraptor.py --check-tools
-python webraptor.py --help
+python wRaptor.py --check-tools
+python wRaptor.py --help
 ```
 
 ffuf uses SecLists `directory-list-2.3-medium.txt` when installed, with Dirb or SecLists `common.txt` as fallbacks.
