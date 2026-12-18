@@ -50,6 +50,8 @@ It also flags object references that merit an authorized access-control comparis
 
 GraphQL/API checks passively identify observed GraphQL routes or responses, schema/introspection markers, API documentation, and JSON API endpoints. They do not issue introspection queries, enumerate routes, mutate data, or test authorization; each result is a Needs Review lead.
 
+The HTTP review also looks for state-changing forms without recognizable CSRF tokens, external destinations in redirect-like parameters, and traversal or filesystem-wrapper markers in file-like parameters. These are passive candidates only: wRaptor does not submit forms, follow attacker-controlled redirects, or read files.
+
 If your Katana package lacks required options such as `-mdp`, rerun `./install.sh`. The installer installs a compatible managed build when needed; wRaptor prefers that build even without activating the virtual environment.
 
 ## Layout

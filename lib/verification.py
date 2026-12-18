@@ -759,6 +759,16 @@ BUSINESS_FIELD = re.compile(
 BUSINESS_MARKER = re.compile(
     r'\b(?:checkout|confirm(?:ation)?|finali[sz]e|payment|review order|step\s+[1-9]|submit order|'
     r'approve|transfer|refund|shipping|billing)\b', re.I)
+CSRF_FIELD = re.compile(r'(?:csrf|xsrf|authenticity|requestverification|__requestverificationtoken|_token)', re.I)
+REDIRECT_PARAMETER = re.compile(
+    r'^(?:redirect(?:[_-]?(?:to|uri|url))?|return(?:[_-]?url)?|next|continue|dest(?:ination)?|'
+    r'target|goto|go|callback|checkout[_-]?url)$', re.I)
+PATH_PARAMETER = re.compile(
+    r'^(?:file|filename|filepath|path|template|include|page|document|resource|view|lang|language|'
+    r'dir|directory|folder|download|attachment)$', re.I)
+PATH_INPUT_MARKER = re.compile(
+    r'(?:\.\.(?:/|\\)|%2e%2e(?:%2f|%5c)|(?:^|[?&])(?:file|path)=[^&]*\.\.(?:/|\\)|'
+    r'^(?:/etc/|/var/|/proc/|/home/|[A-Za-z]:[\\/])|^(?:php|file|zip|data|jar|classpath)://)', re.I)
 GRAPHQL_ROUTE = re.compile(r'/(?:api/)?graphql(?:/|$)', re.I)
 API_ROUTE = re.compile(r'/(?:api|rest)(?:/|$)', re.I)
 API_DOC_ROUTE = re.compile(r'/(?:api/)?(?:openapi(?:\.json|\.ya?ml)?|swagger(?:\.json|\.ya?ml)?|api-docs|swagger-ui|redoc)(?:/|$)', re.I)
@@ -1113,6 +1123,89 @@ def passive_http_observations(response, body, *, page=None, anonymous=False, tru
             'Forms': form_reviews,
             'Workflow markers': workflow_markers,
         }, 'Review server-side authorization, recalculation, state transitions, replay protection, and ordering. This passive signal does not demonstrate a business-logic bypass.')
+
+    if response.status_code == 200 and media_type == 'text/html' and page is not None:
+        csrf_reviews = []
+        for form in page.form_descriptions(response.url):
+            method = form.get('Method', 'GET').upper()
+            if method not in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+                continue
+            fields = form.get('Field names', [])
+            token_fields = [field for field in fields if CSRF_FIELD.search(field)]
+            if not token_fields:
+                csrf_reviews.append({
+                    'Form endpoint': form.get('Form endpoint', str(response.url.copy_with(query=None, fragment=None))),
+                    'Method': method,
+                    'Field names': fields,
+                    'CSRF token observed': False,
+                })
+        if csrf_reviews:
+            record('CSRF Protection Not Observed', {
+                'Endpoint': endpoint,
+                'Forms': csrf_reviews,
+                'Request context': request_context,
+            }, 'A state-changing form did not contain a recognizable CSRF token. SameSite cookies, Origin/Referer validation, framework middleware, or other protections may still apply; no form was submitted.')
+
+    redirect_candidates = []
+    for name, value in query_parameters:
+        if not REDIRECT_PARAMETER.fullmatch(name.strip()) or not value.strip():
+            continue
+        candidate = value.strip()
+        if candidate.startswith('//'):
+            destination = urlsplit('http:' + candidate)
+        else:
+            destination = urlsplit(candidate)
+        if destination.scheme not in {'http', 'https'} or not destination.hostname:
+            continue
+        target_host = (response.url.host or '').rstrip('.').lower()
+        destination_host = destination.hostname.rstrip('.').lower()
+        if destination_host == target_host:
+            continue
+        redirect_candidates.append({
+            'Parameter': name.strip(),
+            'Destination': 'external absolute URL',
+            'Destination host': destination_host[:253],
+        })
+    if response.status_code == 200 and redirect_candidates:
+        record('Open Redirect Candidate', {
+            'Endpoint': endpoint,
+            'Parameters': redirect_candidates,
+            'Request context': request_context,
+        }, 'A redirect-like parameter contained an external destination. This is a candidate only; the application did not receive a redirect request from this passive check.')
+
+    path_candidates = []
+    for name, value in query_parameters:
+        if not PATH_PARAMETER.fullmatch(name.strip()) or not value.strip():
+            continue
+        candidate = value.strip()
+        if not PATH_INPUT_MARKER.search(candidate):
+            continue
+        if re.search(r'\.\.(?:/|\\)|%2e%2e(?:%2f|%5c)', candidate, re.I):
+            marker = 'relative traversal sequence'
+        elif re.match(r'^(?:php|file|zip|data|jar|classpath)://', candidate, re.I):
+            marker = 'filesystem or interpreter wrapper scheme'
+        else:
+            marker = 'absolute filesystem path'
+        path_candidates.append({'Parameter': name.strip(), 'Input marker': marker})
+    if response.status_code == 200 and path_candidates:
+        response_markers = []
+        for signature, label in (
+            ('failed to open stream:', 'PHP file-open error'),
+            ('java.io.FileNotFoundException:', 'Java file-not-found error'),
+            ('FileNotFoundError: [Errno 2]', 'Python file-not-found error'),
+            ('PermissionError: [Errno 13]', 'Python permission error'),
+        ):
+            if signature.lower() in normalized_text:
+                response_markers.append(label)
+        evidence = {
+            'Endpoint': endpoint,
+            'Parameters': path_candidates,
+            'Request context': request_context,
+        }
+        if response_markers:
+            evidence['Response indicators'] = response_markers
+        record('Path Traversal/LFI Candidate', evidence,
+               'A file-like parameter contained a traversal, absolute-path, or wrapper marker. This passive check did not read a file or submit a modified request; validate authorization and path canonicalization in an approved test environment.')
 
     contexts = ReflectionContexts(parameters)
     if response.status_code == 200 and media_type == 'text/html' and parameters:
@@ -1525,6 +1618,9 @@ OWASP_OBSERVATIONS = {
     'GraphQL Error Details Exposed': 'A10',
     'API Documentation Observed — Authorization Review': 'A02',
     'API Endpoint Observed — Authorization Review': 'A01',
+    'CSRF Protection Not Observed': 'A01',
+    'Open Redirect Candidate': 'A01',
+    'Path Traversal/LFI Candidate': 'A05',
     'SQL Injection': 'A05',
     'Stored Cross-Site Scripting (XSS)': 'A05',
     'Filesystem error exposed': 'A10',
@@ -1793,6 +1889,45 @@ def render_report(report):
             if markers:
                 evidence_html += '<p><strong>Observed markers</strong></p><ul>' + ''.join(
                     '<li><code>' + esc(marker) + '</code></li>' for marker in markers
+                ) + '</ul>'
+            if evidence.get('Request context'):
+                evidence_html += '<p><strong>Request context</strong> ' + esc(evidence['Request context']) + '</p>'
+        elif item['title'] == 'CSRF Protection Not Observed':
+            evidence = item['evidence']
+            evidence_html = '<p><strong>Endpoint</strong> <code>' + esc(evidence.get('Endpoint', observed_url)) + '</code></p>'
+            evidence_html += '<p><strong>State-changing forms without a recognized token</strong></p><ul>'
+            evidence_html += ''.join(
+                '<li><strong>' + esc(form.get('Method', 'POST')) + '</strong> <code>' +
+                esc(form.get('Form endpoint', 'Unavailable')) + '</code><ul>' +
+                '<li>Fields: ' + esc(', '.join(form.get('Field names', [])) or 'none observed') + '</li>' +
+                '<li>CSRF token observed: no</li></ul></li>'
+                for form in evidence.get('Forms', [])
+            ) + '</ul>'
+            if evidence.get('Request context'):
+                evidence_html += '<p><strong>Request context</strong> ' + esc(evidence['Request context']) + '</p>'
+        elif item['title'] == 'Open Redirect Candidate':
+            evidence = item['evidence']
+            evidence_html = '<p><strong>Endpoint</strong> <code>' + esc(evidence.get('Endpoint', observed_url)) + '</code></p>'
+            evidence_html += '<p><strong>Redirect-like parameters</strong></p><ul>' + ''.join(
+                '<li><code>' + esc(candidate.get('Parameter', 'Unavailable')) + '</code> · ' +
+                esc(candidate.get('Destination', 'external destination')) + ' · host <code>' +
+                esc(candidate.get('Destination host', 'Unavailable')) + '</code></li>'
+                for candidate in evidence.get('Parameters', [])
+            ) + '</ul>'
+            if evidence.get('Request context'):
+                evidence_html += '<p><strong>Request context</strong> ' + esc(evidence['Request context']) + '</p>'
+        elif item['title'] == 'Path Traversal/LFI Candidate':
+            evidence = item['evidence']
+            evidence_html = '<p><strong>Endpoint</strong> <code>' + esc(evidence.get('Endpoint', observed_url)) + '</code></p>'
+            evidence_html += '<p><strong>Path-like parameters</strong></p><ul>' + ''.join(
+                '<li><code>' + esc(candidate.get('Parameter', 'Unavailable')) + '</code> · ' +
+                esc(candidate.get('Input marker', 'path marker')) + '</li>'
+                for candidate in evidence.get('Parameters', [])
+            ) + '</ul>'
+            if evidence.get('Response indicators'):
+                evidence_html += '<p><strong>Response indicators</strong></p><ul>' + ''.join(
+                    '<li><code>' + esc(marker) + '</code></li>'
+                    for marker in evidence['Response indicators']
                 ) + '</ul>'
             if evidence.get('Request context'):
                 evidence_html += '<p><strong>Request context</strong> ' + esc(evidence['Request context']) + '</p>'
